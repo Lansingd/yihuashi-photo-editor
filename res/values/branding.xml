@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">一画室修图</string>
+    <string name="copyright_notice">© 2026 一画室 版权所有</string>
+    <color name="launcher_background">#FFF8E7</color>
+</resources>

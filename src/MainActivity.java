@@ -1,0 +1,1198 @@
+package com.yihuashi.pic;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.*;
+import android.content.res.ColorStateList;
+import android.database.Cursor;
+import android.graphics.*;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.Bundle;
+import android.provider.MediaStore;
+import android.text.InputFilter;
+import android.view.*;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.*;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayDeque;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.function.IntConsumer;
+
+public final class MainActivity extends Activity {
+    private static final int PAPER = 0xfffffbf1;
+    private static final int INK = 0xff27231e;
+    private static final int MUTED = 0xff635b50;
+    private static final int HAIRLINE = 0xffe7decf;
+    private static final int GOLD = 0xffffd664;
+    private static final int DECK = 0xffeee9df;
+    private static final int EDIT = 0, TONE = 1, RETOUCH = 2, FRAME = 3, CAPTION = 4;
+    private static final int CROP = 0, ROTATE = 1, CORRECT = 2;
+    private static final String[] TABS = {"编辑", "调色", "消除笔", "边框", "署名"};
+    private static final String[] EDIT_TOOLS = {"裁剪", "旋转", "矫正"};
+    private static final String[] TONES = {"曝光", "亮度", "对比度", "饱和度", "色温"};
+    private static final String ALBUM = "Pictures/一画室修图";
+    private static final DateTimeFormatter FILE_DATE = DateTimeFormatter.ofPattern("yy-M-d", Locale.ROOT);
+
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final ArrayDeque<PhotoEdit> undoStack = new ArrayDeque<>();
+    private final ArrayDeque<PhotoEdit> redoStack = new ArrayDeque<>();
+    private final Typeface[] typefaces = new Typeface[PhotoEdit.FONT_NAMES.length];
+    private PhotoEdit edit = new PhotoEdit();
+    private PhotoEdit beforeAuto, autoUndo, autoRedo;
+    private Bitmap photo;
+    private String savedFilename;
+    private LinearLayout page, toolbar, panel, tabs, shortcuts;
+    private CanvasView preview;
+    private TextView title, undo, redo, save, pick, undoAuto, autoApply;
+    private int tab, tone, editTool, savedCount;
+    private int beforeAutoTab, beforeAutoTool, autoUndoTab, autoUndoTool;
+    private boolean beforeAutoGuidePreview, autoUndoGuidePreview, beforeAutoDirty;
+    private int brushSize = 24;
+    private boolean busy, dirty, correctionPreview;
+
+    @Override public void onCreate(Bundle state) {
+        super.onCreate(state);
+        typefaces[0] = Typeface.DEFAULT;
+        showHome();
+        openIntent(getIntent());
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        openIntent(intent);
+    }
+
+    @Override protected void onDestroy() {
+        worker.shutdown();
+        super.onDestroy();
+    }
+
+    private void openIntent(Intent intent) {
+        if (Intent.ACTION_EDIT.equals(intent.getAction())) {
+            readPhoto(intent.getData());
+        } else if (Intent.ACTION_SEND.equals(intent.getAction())) {
+            readPhoto(intent.getParcelableExtra(Intent.EXTRA_STREAM));
+        }
+    }
+
+    private void pickPhoto() {
+        Runnable picker = () -> {
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                Intent photos = new Intent(MediaStore.ACTION_PICK_IMAGES).setType("image/*");
+                try {
+                    startActivityForResult(photos, 1);
+                    return;
+                } catch (ActivityNotFoundException noPhotoPicker) {
+                    // Devices without the system photo picker can open the image as a document.
+                }
+            }
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*")
+                    .addCategory(Intent.CATEGORY_OPENABLE);
+            startActivityForResult(intent, 1);
+        };
+        if (photo != null && dirty) {
+            new AlertDialog.Builder(this).setTitle("打开另一张照片？")
+                    .setMessage("当前修改还未保存。")
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("打开照片", (dialog, button) -> picker.run()).show();
+        } else {
+            picker.run();
+        }
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request == 1 && result == RESULT_OK && data != null) readPhoto(data.getData());
+    }
+
+    @Override public void onBackPressed() {
+        if (busy) return;
+        if (beforeAuto != null) {
+            cancelAuto();
+            return;
+        }
+        if (photo == null) {
+            super.onBackPressed();
+        } else if (!dirty) {
+            showHome();
+        } else {
+            new AlertDialog.Builder(this).setTitle("退出这张照片？")
+                    .setMessage("当前修改还未保存。")
+                    .setNegativeButton("继续编辑", null)
+                    .setPositiveButton("退出", (dialog, button) -> showHome()).show();
+        }
+    }
+
+    private void readPhoto(Uri uri) {
+        if (uri == null || busy) return;
+        busy = true;
+        showStatus("正在打开照片…");
+        worker.execute(() -> {
+            try {
+                ImageDecoder.Source source = ImageDecoder.createSource(getContentResolver(), uri);
+                Bitmap decoded = ImageDecoder.decodeBitmap(source, (decoder, info, src) -> {
+                    int width = info.getSize().getWidth(), height = info.getSize().getHeight();
+                    float scale = Math.min(1, 4096f / Math.max(width, height));
+                    decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+                    decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB));
+                    decoder.setTargetSize(Math.max(1, Math.round(width * scale)),
+                            Math.max(1, Math.round(height * scale)));
+                });
+                runOnUiThread(() -> {
+                    if (isDestroyed()) return;
+                    photo = decoded;
+                    edit = nextPhotoStyle();
+                    beforeAuto = autoUndo = autoRedo = null;
+                    undoStack.clear();
+                    redoStack.clear();
+                    tab = EDIT;
+                    editTool = CROP;
+                    tone = 0;
+                    correctionPreview = false;
+                    savedFilename = null;
+                    dirty = busy = false;
+                    showEditor();
+                });
+            } catch (IOException | RuntimeException | OutOfMemoryError failure) {
+                runOnUiThread(() -> {
+                    busy = false;
+                    showStatus("无法打开此图片");
+                    Toast.makeText(this, "无法打开此图片", Toast.LENGTH_LONG).show();
+                });
+            }
+        });
+    }
+
+    private void savePhoto() {
+        if (photo == null || busy || beforeAuto != null) return;
+        if (savedFilename != null && !dirty) {
+            showSaved();
+            return;
+        }
+        busy = true;
+        showStatus("正在保存…");
+        Bitmap input = photo;
+        PhotoEdit settings = edit.copy();
+        Typeface font = typeface(settings.font);
+        String requestedFilename = filenameFor(settings.caption, LocalDate.now());
+        worker.execute(() -> {
+            Uri uri = null;
+            Bitmap output = null;
+            try {
+                RectF bounds = settings.outputRect(input);
+                int width = Math.max(1, Math.round(bounds.width()));
+                int height = Math.max(1, Math.round(bounds.height()));
+                output = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+                Canvas canvas = new Canvas(output);
+                canvas.scale(width / bounds.width(), height / bounds.height());
+                settings.render(canvas, input, font, true);
+
+                ContentValues media = new ContentValues();
+                media.put(MediaStore.Images.Media.DISPLAY_NAME, requestedFilename);
+                media.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
+                media.put(MediaStore.Images.Media.RELATIVE_PATH, ALBUM);
+                media.put(MediaStore.Images.Media.IS_PENDING, 1);
+                ContentResolver store = getContentResolver();
+                uri = store.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, media);
+                if (uri == null) throw new IOException("No media item");
+                try (OutputStream stream = store.openOutputStream(uri)) {
+                    if (stream == null || !output.compress(Bitmap.CompressFormat.JPEG, 96, stream)) {
+                        throw new IOException("Could not write JPEG");
+                    }
+                }
+                ContentValues ready = new ContentValues();
+                ready.put(MediaStore.Images.Media.IS_PENDING, 0);
+                if (store.update(uri, ready, null, null) != 1) throw new IOException("Could not publish JPEG");
+                String filename = displayName(store, uri, requestedFilename);
+                runOnUiThread(() -> {
+                    busy = false;
+                    savedFilename = filename;
+                    dirty = false;
+                    if (!isDestroyed()) {
+                        savedCount++;
+                        rememberStyle(settings);
+                        showStatus(batchStatus());
+                        showSaved();
+                    }
+                });
+            } catch (IOException | RuntimeException | OutOfMemoryError failure) {
+                if (uri != null) {
+                    try { getContentResolver().delete(uri, null, null); }
+                    catch (RuntimeException ignored) { }
+                }
+                runOnUiThread(() -> {
+                    busy = false;
+                    showStatus("保存失败");
+                    if (!isDestroyed()) Toast.makeText(this, "保存失败，请检查手机存储空间", Toast.LENGTH_LONG).show();
+                });
+            } finally {
+                if (output != null) output.recycle();
+            }
+        });
+    }
+
+    private void autoEdit() {
+        if (photo == null || busy || beforeAuto != null) return;
+        busy = true;
+        showStatus("正在识别画纸…");
+        Bitmap input = photo;
+        worker.execute(() -> {
+            PaperCorrection found = null;
+            Bitmap preview = input;
+            try {
+                float scale = Math.min(1, 640f / Math.max(input.getWidth(), input.getHeight()));
+                int width = Math.max(1, Math.round(input.getWidth() * scale));
+                int height = Math.max(1, Math.round(input.getHeight() * scale));
+                preview = Bitmap.createScaledBitmap(input, width, height, true);
+                int[] pixels = new int[width * height];
+                preview.getPixels(pixels, 0, width, 0, 0, width, height);
+                found = PaperCorrection.fromDetectedCorners(PaperEdgeDetector.detect(pixels, width, height));
+            } catch (RuntimeException | OutOfMemoryError failure) {
+                android.util.Log.w("StudioAutoEdit", "Paper detection failed", failure);
+            } finally {
+                if (preview != input) preview.recycle();
+            }
+            PaperCorrection result = found;
+            runOnUiThread(() -> {
+                if (isDestroyed()) return;
+                busy = false;
+                showStatus(batchStatus());
+                if (result == null) {
+                    new AlertDialog.Builder(this).setTitle("未找到清晰的画纸四角")
+                            .setMessage("可以拖动四角，手动对齐画纸边缘。")
+                            .setNegativeButton("取消", null)
+                            .setPositiveButton("手动矫正", (dialog, action) -> {
+                                showAutoReview(null);
+                            }).show();
+                    return;
+                }
+                showAutoReview(result);
+            });
+        });
+    }
+
+    private void showAutoReview(PaperCorrection correction) {
+        beforeAuto = edit;
+        beforeAutoTab = tab;
+        beforeAutoTool = editTool;
+        beforeAutoGuidePreview = correctionPreview;
+        edit = edit.copy();
+        edit.correction = correction;
+        edit.angle = 0;
+        edit.crop.set(0, 0, 1, 1);
+        edit.circleX = edit.circleY = .5f;
+        edit.circleZoom = 100;
+        if (edit.frame == 0) edit.frame = PhotoEdit.BLACK_FRAME;
+        tab = EDIT;
+        editTool = CORRECT;
+        correctionPreview = correction != null;
+        showStatus("核对裁切");
+        updatePanel();
+    }
+
+    private void cancelAuto() {
+        if (beforeAuto == null) return;
+        edit = beforeAuto;
+        beforeAuto = null;
+        tab = beforeAutoTab;
+        editTool = beforeAutoTool;
+        correctionPreview = beforeAutoGuidePreview;
+        showStatus(batchStatus());
+        updatePanel();
+    }
+
+    private void applyAuto() {
+        autoUndo = beforeAuto;
+        autoRedo = null;
+        autoUndoTab = beforeAutoTab;
+        autoUndoTool = beforeAutoTool;
+        autoUndoGuidePreview = beforeAutoGuidePreview;
+        beforeAutoDirty = dirty;
+        beforeAuto = null;
+        addUndo(autoUndo);
+        tab = FRAME;
+        updatePanel();
+    }
+
+    private static String filenameFor(String caption, LocalDate date) {
+        String name = caption.replaceAll("[\\p{Cntrl}<>:\"/\\\\|?*]+", " ")
+                .replaceAll("[\\p{Z}\\s]+", " ").replaceAll("^[. ]+|[. ]+$", "");
+        if (name.isEmpty()) name = "一画室";
+        int length = name.codePointCount(0, name.length());
+        if (length > 50) name = name.substring(0, name.offsetByCodePoints(0, 50)).trim();
+        return name + " " + FILE_DATE.format(date) + ".jpg";
+    }
+
+    private static String displayName(ContentResolver store, Uri uri, String fallback) {
+        try (Cursor row = store.query(uri, new String[]{MediaStore.Images.Media.DISPLAY_NAME}, null, null, null)) {
+            if (row != null && row.moveToFirst() && !row.isNull(0)) return row.getString(0);
+        } catch (RuntimeException ignored) {
+            // The JPEG is already published even if its display name cannot be read back.
+        }
+        return fallback;
+    }
+
+    private void repair(Path stroke, float diameter) {
+        if (busy || edit.retouches.size() >= 36) {
+            if (!busy) Toast.makeText(this, "这张照片的修补笔画已达上限", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        busy = true;
+        showStatus("正在修补…");
+        Bitmap input = photo;
+        List<RetouchPatch> previous = new java.util.ArrayList<>(edit.retouches);
+        worker.execute(() -> {
+            RetouchPatch patch;
+            try {
+                patch = RetouchPatch.fill(input, previous, stroke, diameter);
+            } catch (RuntimeException | OutOfMemoryError failure) {
+                patch = null;
+            }
+            RetouchPatch result = patch;
+            runOnUiThread(() -> {
+                if (isDestroyed()) return;
+                busy = false;
+                if (result != null) {
+                    change(() -> edit.retouches.add(result));
+                } else {
+                    showStatus(batchStatus());
+                    Toast.makeText(this, "这笔未能修补，请缩小涂抹范围", Toast.LENGTH_SHORT).show();
+                }
+            });
+        });
+    }
+
+    private void showSaved() {
+        new AlertDialog.Builder(this).setTitle("已保存到相册")
+                .setMessage(savedFilename + "\n" + batchStatus() + "　·　" + ALBUM)
+                .setNegativeButton("继续编辑", null)
+                .setPositiveButton("开始下一张", (dialog, button) -> pickPhoto()).show();
+    }
+
+    private String batchStatus() { return "已保存 " + savedCount + " 张"; }
+
+    private PhotoEdit nextPhotoStyle() {
+        SharedPreferences style = getSharedPreferences("photo_style", MODE_PRIVATE);
+        PhotoEdit next = new PhotoEdit();
+        next.frame = style.getInt("frame", 0);
+        next.frameWidth = style.getInt("frameWidth", next.frameWidth);
+        next.font = style.getInt("font", 0);
+        next.textColor = style.getInt("textColor", 0);
+        next.textSize = style.getInt("textSize", next.textSize);
+        next.textX = style.getFloat("textX", next.textX);
+        next.textY = style.getFloat("textY", next.textY);
+        return next;
+    }
+
+    private void rememberStyle(PhotoEdit style) {
+        getSharedPreferences("photo_style", MODE_PRIVATE).edit()
+                .putInt("frame", style.frame).putInt("frameWidth", style.frameWidth)
+                .putInt("font", style.font).putInt("textColor", style.textColor).putInt("textSize", style.textSize)
+                .putFloat("textX", style.textX).putFloat("textY", style.textY).apply();
+    }
+
+    private void showHome() {
+        photo = null;
+        preview = null;
+        page = column();
+        page.setBackgroundColor(PAPER);
+        page.setPadding(dp(28), dp(24), dp(28), dp(24));
+        page.setGravity(Gravity.CENTER);
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.drawable.studio_icon);
+        page.addView(logo, new LinearLayout.LayoutParams(dp(116), dp(116)));
+        title = label(getString(R.string.app_name), 31, INK, true);
+        title.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams heading = new LinearLayout.LayoutParams(-1, -2);
+        heading.topMargin = dp(18);
+        page.addView(title, heading);
+        TextView open = button("打开照片", true, this::pickPhoto);
+        LinearLayout.LayoutParams action = new LinearLayout.LayoutParams(dp(196), dp(51));
+        action.topMargin = dp(27);
+        page.addView(open, action);
+        TextView about = button("关于与版权", false, this::showAbout);
+        LinearLayout.LayoutParams details = new LinearLayout.LayoutParams(dp(126), dp(42));
+        details.topMargin = dp(9);
+        page.addView(about, details);
+        setContentView(page);
+    }
+
+    private void showAbout() {
+        String version;
+        try {
+            version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (android.content.pm.PackageManager.NameNotFoundException impossible) {
+            version = "";
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.app_name)
+                .setMessage("版本 " + version + "\n\n" + getString(R.string.copyright_notice)
+                        + "\n\n内置字体依其各自的 SIL 开放字体许可证使用。")
+                .setPositiveButton("完成", null)
+                .show();
+    }
+
+    private void showEditor() {
+        page = column();
+        page.setBackgroundColor(PAPER);
+        toolbar = row();
+        toolbar.setGravity(Gravity.CENTER_VERTICAL);
+        toolbar.setPadding(dp(9), 0, dp(9), 0);
+        pick = button("选图", false, this::pickPhoto);
+        toolbar.addView(pick, new LinearLayout.LayoutParams(dp(48), dp(36)));
+        title = label(batchStatus(), 15, INK, true);
+        title.setGravity(Gravity.CENTER);
+        toolbar.addView(title, new LinearLayout.LayoutParams(0, -1, 1));
+        undo = button("撤销", false, () -> history(undoStack, redoStack));
+        undo.setContentDescription("撤销");
+        toolbar.addView(undo, new LinearLayout.LayoutParams(dp(43), dp(39)));
+        redo = button("重做", false, () -> history(redoStack, undoStack));
+        redo.setContentDescription("重做");
+        toolbar.addView(redo, new LinearLayout.LayoutParams(dp(43), dp(39)));
+        save = button("保存", true, this::savePhoto);
+        toolbar.addView(save, new LinearLayout.LayoutParams(dp(58), dp(38)));
+        page.addView(toolbar, new LinearLayout.LayoutParams(-1, dp(55)));
+        preview = new CanvasView();
+        page.addView(preview, new LinearLayout.LayoutParams(-1, 0, 1));
+        shortcuts = row();
+        shortcuts.setPadding(dp(12), dp(4), dp(12), dp(3));
+        TextView auto = button("一键修图", true, this::autoEdit);
+        shortcuts.addView(auto, new LinearLayout.LayoutParams(0, -1, 1));
+        undoAuto = button("撤销一键修图", false, () -> history(undoStack, redoStack));
+        LinearLayout.LayoutParams undoSize = new LinearLayout.LayoutParams(dp(106), -1);
+        undoSize.leftMargin = dp(5);
+        shortcuts.addView(undoAuto, undoSize);
+        page.addView(shortcuts, new LinearLayout.LayoutParams(-1, dp(48)));
+        panel = column();
+        panel.setPadding(dp(12), dp(8), dp(12), dp(4));
+        page.addView(panel, new LinearLayout.LayoutParams(-1, -2));
+        View rule = new View(this);
+        rule.setBackgroundColor(HAIRLINE);
+        page.addView(rule, new LinearLayout.LayoutParams(-1, dp(1)));
+        tabs = row();
+        tabs.setPadding(dp(5), dp(4), dp(5), dp(4));
+        page.addView(tabs, new LinearLayout.LayoutParams(-1, dp(53)));
+        setContentView(page);
+        updatePanel();
+        updateActions();
+    }
+
+    private void showStatus(String text) {
+        if (title != null) title.setText(text);
+        if (save != null && photo != null) save.setEnabled(!busy && beforeAuto == null);
+    }
+
+    private void checkpoint() {
+        addUndo(edit.copy());
+    }
+
+    private void addUndo(PhotoEdit previous) {
+        undoStack.push(previous);
+        if (undoStack.size() > 30) undoStack.removeLast();
+        redoStack.clear();
+        dirty = true;
+        showStatus(batchStatus());
+        updateActions();
+    }
+
+    private void history(ArrayDeque<PhotoEdit> from, ArrayDeque<PhotoEdit> to) {
+        if (from.isEmpty() || busy) return;
+        PhotoEdit target = from.pop();
+        if (autoUndo != null && target == autoUndo) {
+            autoRedo = edit.copy();
+            to.push(autoRedo);
+            edit = target.copy();
+            dirty = beforeAutoDirty;
+            tab = autoUndoTab;
+            editTool = autoUndoTool;
+            correctionPreview = autoUndoGuidePreview;
+        } else {
+            boolean redoAuto = autoRedo != null && target == autoRedo;
+            to.push(redoAuto ? autoUndo : edit.copy());
+            edit = target.copy();
+            dirty = true;
+            if (redoAuto) tab = FRAME;
+        }
+        updatePanel();
+    }
+
+    private void updateActions() {
+        if (undo == null) return;
+        boolean reviewing = beforeAuto != null;
+        pick.setEnabled(!reviewing);
+        shortcuts.setVisibility(reviewing ? View.GONE : View.VISIBLE);
+        undoAuto.setVisibility(!reviewing && autoUndo != null && undoStack.peek() == autoUndo ? View.VISIBLE : View.GONE);
+        undo.setEnabled(!reviewing && !undoStack.isEmpty());
+        undo.setAlpha(undo.isEnabled() ? 1 : .36f);
+        redo.setEnabled(!reviewing && !redoStack.isEmpty());
+        redo.setAlpha(redo.isEnabled() ? 1 : .36f);
+        save.setEnabled(!reviewing && !busy);
+    }
+
+    private void change(Runnable action) {
+        if (busy) return;
+        checkpoint();
+        action.run();
+        updatePanel();
+    }
+
+    private void updatePanel() {
+        panel.removeAllViews();
+        tabs.removeAllViews();
+        preview.setContentDescription("照片预览");
+        tabs.setVisibility(beforeAuto == null ? View.VISIBLE : View.GONE);
+        if (beforeAuto != null) {
+            panel.addView(label(correctionPreview ? "核对画纸是否裁完整" : "拖动四角对齐画纸边缘",
+                    14, INK, true), new LinearLayout.LayoutParams(-1, dp(35)));
+            LinearLayout actions = row();
+            addSmallButton(actions, "取消", false, this::cancelAuto);
+            addSmallButton(actions, correctionPreview ? "调整四角" : "预览结果", false, () -> {
+                correctionPreview = !correctionPreview;
+                updatePanel();
+            });
+            autoApply = addSmallButton(actions, "应用修图", true, this::applyAuto);
+            setAutoApplyEnabled();
+            panel.addView(actions, new LinearLayout.LayoutParams(-1, dp(44)));
+            updateActions();
+            preview.invalidate();
+            return;
+        }
+        for (int i = 0; i < TABS.length; i++) {
+            int index = i;
+            tabs.addView(button(TABS[i], i == tab, () -> {
+                tab = index;
+                updatePanel();
+            }), new LinearLayout.LayoutParams(0, -1, 1));
+        }
+        switch (tab) {
+            case EDIT:
+                showEditTools();
+                break;
+            case TONE:
+                choices(TONES, tone, index -> { tone = index; updatePanel(); });
+                slider(TONES[tone], -100, 100, toneValue(), false, this::setTone);
+                break;
+            case RETOUCH:
+                panel.addView(label("轻点或涂过污渍，松手后修补", 13, INK, true), new LinearLayout.LayoutParams(-1, dp(31)));
+                slider("笔刷大小", 8, 70, brushSize, false, value -> brushSize = value, false);
+                break;
+            case FRAME:
+                frameChoices();
+                if (edit.frame != 0) slider("边框宽度", 35, 175, edit.frameWidth, false, value -> edit.frameWidth = value);
+                if (edit.frame == PhotoEdit.ROUND_FRAME) {
+                    slider("画面缩放", PhotoEdit.MIN_CIRCLE_ZOOM, PhotoEdit.MAX_CIRCLE_ZOOM,
+                            edit.circleZoom, false, value -> edit.circleZoom = value);
+                    panel.addView(label("双指缩放或拖动画面", 12, MUTED, false), new LinearLayout.LayoutParams(-1, dp(24)));
+                }
+                break;
+            case CAPTION:
+                LinearLayout textTools = row();
+                String textLabel = edit.caption.isEmpty() ? "输入学生姓名" : edit.caption.replace('\n', ' ');
+                TextView captionButton = button(textLabel, true, this::editCaption);
+                captionButton.setContentDescription(edit.caption.isEmpty() ? textLabel : "修改署名");
+                captionButton.setSingleLine();
+                captionButton.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                panel.addView(captionButton, new LinearLayout.LayoutParams(-1, dp(39)));
+                addSmallButton(textTools, PhotoEdit.FONT_NAMES[edit.font] + " ▾", false, this::chooseFont);
+                addSmallButton(textTools, "颜色 ▾", false, this::chooseColor);
+                panel.addView(textTools, new LinearLayout.LayoutParams(-1, dp(41)));
+                slider("字号", 2, 22, edit.textSize, false, value -> edit.textSize = value);
+                if (!edit.caption.isEmpty()) {
+                    preview.setContentDescription("照片预览，可拖动署名调整位置");
+                }
+                break;
+        }
+        updateActions();
+        preview.invalidate();
+    }
+
+    private void setAutoApplyEnabled() {
+        boolean hasCorners = edit.correction != null;
+        autoApply.setEnabled(hasCorners);
+        autoApply.setAlpha(hasCorners ? 1 : .40f);
+    }
+
+    private void showEditTools() {
+        choices(EDIT_TOOLS, editTool, index -> {
+            editTool = index;
+            correctionPreview = false;
+            updatePanel();
+        });
+        if (editTool == ROTATE) {
+            slider("微调角度", -450, 450, Math.round(edit.angle * 10), true, value -> edit.angle = value / 10f);
+            choices(new String[]{"左转 90°", "右转 90°", "重置角度"}, -1, index -> change(() -> {
+                if (index == 2) {
+                    edit.quarterTurns = 0;
+                    edit.angle = 0;
+                } else {
+                    edit.quarterTurns = Math.floorMod(edit.quarterTurns + (index == 0 ? -1 : 1), 4);
+                }
+                edit.crop.set(0, 0, 1, 1);
+            }));
+        } else if (editTool == CROP) {
+            TextView cropSize = label(cropDimensions(), 13, INK, false);
+            cropSize.setTag("cropSize");
+            panel.addView(cropSize, new LinearLayout.LayoutParams(-1, dp(35)));
+            choices(new String[]{"原始", "1:1", "3:4", "2:3", "4:5", "4:3"}, -1,
+                    index -> setCropRatio(new float[]{0, 1, .75f, 2f / 3f, .8f, 4f / 3f}[index]));
+        } else {
+            String hint = correctionPreview ? "已拉正的预览" : "把四个角拖到画纸边角";
+            panel.addView(label(hint, 13, INK, true), new LinearLayout.LayoutParams(-1, dp(35)));
+            choices(new String[]{correctionPreview ? "调整四角" : "预览矫正", "重置矫正"}, -1, index -> {
+                if (index == 0) {
+                    correctionPreview = !correctionPreview;
+                    updatePanel();
+                } else if (edit.correction != null) {
+                    correctionPreview = false;
+                    change(() -> { edit.correction = null; edit.crop.set(0, 0, 1, 1); });
+                }
+            });
+        }
+    }
+
+    private String cropDimensions() {
+        RectF crop = edit.photoRect(photo);
+        return Math.round(crop.width()) + " × " + Math.round(crop.height()) + " 像素　·　拖动边线裁剪";
+    }
+
+    private int toneValue() {
+        switch (tone) {
+            case 0: return edit.exposure;
+            case 1: return edit.brightness;
+            case 2: return edit.contrast;
+            case 3: return edit.saturation;
+            default: return edit.warmth;
+        }
+    }
+
+    private void setTone(int value) {
+        switch (tone) {
+            case 0: edit.exposure = value; break;
+            case 1: edit.brightness = value; break;
+            case 2: edit.contrast = value; break;
+            case 3: edit.saturation = value; break;
+            default: edit.warmth = value; break;
+        }
+    }
+
+    private void slider(String heading, int low, int high, int value, boolean angle, IntConsumer listener) {
+        slider(heading, low, high, value, angle, listener, true);
+    }
+
+    private void slider(String heading, int low, int high, int value, boolean angle, IntConsumer listener, boolean record) {
+        LinearLayout info = row();
+        TextView name = label(heading, 13, INK, true);
+        info.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
+        TextView amount = label(number(value, angle), 13, MUTED, false);
+        info.addView(amount);
+        panel.addView(info, new LinearLayout.LayoutParams(-1, dp(23)));
+        SeekBar seek = new SeekBar(this);
+        seek.setContentDescription(heading);
+        seek.setMax(high - low);
+        seek.setProgress(value - low);
+        seek.setThumbTintList(ColorStateList.valueOf(0xff8a6416));
+        seek.setProgressTintList(ColorStateList.valueOf(0xffaa7b22));
+        seek.setPadding(dp(14), 0, dp(14), 0);
+        seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            private boolean tracking;
+            @Override public void onStartTrackingTouch(SeekBar bar) {
+                if (!busy && record) checkpoint();
+                tracking = true;
+            }
+            @Override public void onStopTrackingTouch(SeekBar bar) { tracking = false; }
+            @Override public void onProgressChanged(SeekBar bar, int progress, boolean user) {
+                if (!user || busy) return;
+                if (!tracking && record) checkpoint();
+                listener.accept(progress + low);
+                amount.setText(number(progress + low, angle));
+                preview.invalidate();
+            }
+        });
+        panel.addView(seek, new LinearLayout.LayoutParams(-1, dp(44)));
+    }
+
+    private static String number(int value, boolean angle) {
+        if (angle) return String.format(Locale.ROOT, "%.1f°", value / 10f);
+        return Integer.toString(value);
+    }
+
+    private void setCropRatio(float ratio) {
+        change(() -> {
+            float width = edit.width(photo);
+            float height = edit.height(photo);
+            float useWidth = ratio == 0 ? 1 : Math.min(1, height * ratio / width);
+            float useHeight = ratio == 0 ? 1 : Math.min(1, width / (height * ratio));
+            edit.crop.set((1 - useWidth) / 2, (1 - useHeight) / 2, (1 + useWidth) / 2, (1 + useHeight) / 2);
+        });
+    }
+
+    private void frameChoices() {
+        HorizontalScrollView scroll = new HorizontalScrollView(this);
+        scroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout items = row();
+        scroll.addView(items);
+        int[] order = {0, PhotoEdit.BLACK_FRAME, PhotoEdit.ROUND_FRAME, 2, 3, 4, 5, 6, 7};
+        for (int index : order) {
+            TextView tile = button(PhotoEdit.FRAMES[index], index == edit.frame,
+                    () -> change(() -> edit.frame = index));
+            LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(dp(index == PhotoEdit.BLACK_FRAME ? 106 : 77), dp(48));
+            size.rightMargin = dp(4);
+            items.addView(tile, size);
+        }
+        panel.addView(scroll, new LinearLayout.LayoutParams(-1, dp(55)));
+        for (int i = 3; i < order.length; i++) {
+            if (order[i] == edit.frame) {
+                View selected = items.getChildAt(i);
+                scroll.post(() -> scroll.scrollTo(selected.getLeft(), 0));
+                break;
+            }
+        }
+    }
+
+    private void editCaption() {
+        if (busy) return;
+        EditText field = new EditText(this);
+        field.setHint("输入署名或说明");
+        field.setText(edit.caption);
+        field.setTextSize(19);
+        field.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        field.setFilters(new InputFilter[]{new InputFilter.LengthFilter(120)});
+        field.setMaxLines(4);
+        field.setSelectAllOnFocus(true);
+        LinearLayout input = column();
+        input.setPadding(dp(25), dp(5), dp(25), dp(8));
+        input.addView(field, new LinearLayout.LayoutParams(-1, -2));
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("署名").setView(input)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("完成", (box, action) -> {
+                    String caption = field.getText().toString().trim();
+                    if (caption.split("\n", -1).length > 4) {
+                        caption = String.join("\n", java.util.Arrays.copyOf(caption.split("\n"), 4));
+                    }
+                    String result = caption;
+                    if (!edit.caption.equals(result)) change(() -> edit.caption = result);
+                }).create();
+        dialog.setOnShowListener(unused -> {
+            field.requestFocus();
+            dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+            field.post(() -> getSystemService(InputMethodManager.class).showSoftInput(field, InputMethodManager.SHOW_IMPLICIT));
+        });
+        dialog.show();
+    }
+
+    private void chooseFont() {
+        new AlertDialog.Builder(this).setTitle("离线字体")
+                .setSingleChoiceItems(PhotoEdit.FONT_NAMES, edit.font, (dialog, index) -> {
+                    try {
+                        typeface(index);
+                    } catch (RuntimeException failure) {
+                        Toast.makeText(this, "无法加载这个字体", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    dialog.dismiss();
+                    if (edit.font != index) change(() -> edit.font = index);
+                }).setNegativeButton("取消", null).show();
+    }
+
+    private void chooseColor() {
+        String[] labels = {"白色", "黑色", "深棕", "朱红", "金色"};
+        new AlertDialog.Builder(this).setTitle("文字颜色")
+                .setSingleChoiceItems(labels, edit.textColor, (dialog, index) -> {
+                    dialog.dismiss();
+                    if (edit.textColor != index) change(() -> edit.textColor = index);
+                }).setNegativeButton("取消", null).show();
+    }
+
+    private Typeface typeface(int font) {
+        if (typefaces[font] == null) {
+            typefaces[font] = Typeface.createFromAsset(getAssets(), "fonts/" + PhotoEdit.FONT_FILES[font] + ".ttf");
+        }
+        return typefaces[font];
+    }
+
+    private void choices(String[] labels, int selection, IntConsumer clicked) {
+        LinearLayout options = row();
+        for (int i = 0; i < labels.length; i++) {
+            int index = i;
+            addSmallButton(options, labels[i], i == selection, () -> clicked.accept(index));
+        }
+        panel.addView(options, new LinearLayout.LayoutParams(-1, dp(42)));
+    }
+
+    private TextView addSmallButton(LinearLayout options, String name, boolean selected, Runnable click) {
+        TextView button = button(name, selected, click);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, -1, 1);
+        params.setMargins(dp(2), dp(2), dp(2), dp(3));
+        options.addView(button, params);
+        return button;
+    }
+
+    private TextView button(String text, boolean selected, Runnable action) {
+        TextView view = label(text, 13, INK, selected);
+        view.setGravity(Gravity.CENTER);
+        view.setPadding(dp(3), 0, dp(3), 0);
+        view.setBackground(rounded(selected ? GOLD : 0xfff4eee3, 11));
+        view.setOnClickListener(clicked -> { if (!busy) action.run(); });
+        return view;
+    }
+
+    private TextView label(String text, int size, int color, boolean bold) {
+        TextView view = new TextView(this);
+        view.setText(text);
+        view.setTextSize(size);
+        view.setTextColor(color);
+        view.setTypeface(Typeface.DEFAULT, bold ? Typeface.BOLD : Typeface.NORMAL);
+        view.setGravity(Gravity.CENTER_VERTICAL);
+        return view;
+    }
+
+    private LinearLayout row() { return new LinearLayout(this); }
+    private LinearLayout column() {
+        LinearLayout layout = row();
+        layout.setOrientation(LinearLayout.VERTICAL);
+        return layout;
+    }
+    private int dp(float value) { return Math.round(value * getResources().getDisplayMetrics().density); }
+    private GradientDrawable rounded(int color, float radius) {
+        GradientDrawable drawable = new GradientDrawable();
+        drawable.setColor(color);
+        drawable.setCornerRadius(dp(radius));
+        return drawable;
+    }
+
+    private final class CanvasView extends View {
+        private final Paint guide = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint pixels = new Paint(Paint.FILTER_BITMAP_FLAG);
+        private final RectF shown = new RectF();
+        private final RectF initialCrop = new RectF();
+        private final Path brush = new Path();
+        private final Matrix screenToSource = new Matrix();
+        private float sx, sy;
+        private float initialCircleX, initialCircleY;
+        private float pinchSpan, pinchZoom, pinchSourceX, pinchSourceY;
+        private boolean pinched;
+        private float displayScale;
+        private int handle;
+        private boolean moved, brushing;
+
+        CanvasView() {
+            super(MainActivity.this);
+            setContentDescription("照片预览");
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            canvas.drawColor(DECK);
+            if (photo == null) return;
+            boolean crop = isCropping();
+            boolean correct = isCorrecting();
+            RectF area = correct ? new RectF(0, 0, photo.getWidth(), photo.getHeight())
+                    : crop ? new RectF(0, 0, edit.width(photo), edit.height(photo))
+                    : tab == RETOUCH ? edit.photoRect(photo) : edit.outputRect(photo);
+            int padding = dp(crop || correct ? 44 : 24);
+            displayScale = Math.max(.01f, Math.min((getWidth() - padding) / area.width(),
+                    (getHeight() - dp(22)) / area.height()));
+            float width = area.width() * displayScale, height = area.height() * displayScale;
+            float left = (getWidth() - width) / 2, top = (getHeight() - height) / 2;
+            shown.set(left, top, left + width, top + height);
+            canvas.save();
+            canvas.clipRect(shown);
+            canvas.translate(left, top);
+            canvas.scale(displayScale, displayScale);
+            canvas.translate(-area.left, -area.top);
+            if (correct) {
+                edit.original(canvas, photo, true, pixels);
+            } else if (crop || tab == RETOUCH) {
+                edit.image(canvas, photo, true, pixels);
+            } else {
+                edit.render(canvas, photo, typeface(edit.font), true);
+            }
+            canvas.restore();
+            if (crop) drawCrop(canvas);
+            if (correct) drawCorrection(canvas);
+            if (tab == RETOUCH) updateBrushTransform(area);
+            if (brushing) drawBrush(canvas);
+        }
+
+        private boolean isCropping() { return tab == EDIT && editTool == CROP; }
+        private boolean isCorrecting() { return tab == EDIT && editTool == CORRECT && !correctionPreview; }
+
+        private void updateBrushTransform(RectF area) {
+            Matrix sourceToScreen = edit.sourceTransform(photo);
+            sourceToScreen.postTranslate(-area.left, -area.top);
+            sourceToScreen.postScale(displayScale, displayScale);
+            sourceToScreen.postTranslate(shown.left, shown.top);
+            sourceToScreen.invert(screenToSource);
+        }
+
+        private void drawBrush(Canvas canvas) {
+            canvas.save();
+            canvas.clipRect(shown);
+            guide.setColor(0xaaffc449);
+            guide.setStyle(Paint.Style.STROKE);
+            guide.setStrokeCap(Paint.Cap.ROUND);
+            guide.setStrokeJoin(Paint.Join.ROUND);
+            guide.setStrokeWidth(dp(brushSize));
+            canvas.drawPath(brush, guide);
+            guide.setStyle(Paint.Style.FILL);
+            canvas.restore();
+        }
+
+        private PaperCorrection guideCorners() {
+            return edit.correction == null ? new PaperCorrection() : edit.correction;
+        }
+
+        private void drawCorrection(Canvas canvas) {
+            PaperCorrection corners = guideCorners();
+            Path outline = new Path();
+            outline.moveTo(screenX(corners, 0), screenY(corners, 0));
+            for (int i = 1; i < 4; i++) outline.lineTo(screenX(corners, i), screenY(corners, i));
+            outline.close();
+            Path shade = new Path();
+            shade.setFillType(Path.FillType.EVEN_ODD);
+            shade.addRect(shown, Path.Direction.CW);
+            shade.addPath(outline);
+            guide.setColor(0x990f0d0a);
+            canvas.drawPath(shade, guide);
+            guide.setColor(GOLD);
+            guide.setStyle(Paint.Style.STROKE);
+            guide.setStrokeWidth(dp(2));
+            canvas.drawPath(outline, guide);
+            guide.setStyle(Paint.Style.FILL);
+            for (int i = 0; i < 4; i++) {
+                canvas.drawCircle(screenX(corners, i), screenY(corners, i), dp(8), guide);
+            }
+        }
+
+        private float screenX(PaperCorrection corners, int index) { return shown.left + corners.x(index) * shown.width(); }
+        private float screenY(PaperCorrection corners, int index) { return shown.top + corners.y(index) * shown.height(); }
+
+        private void drawCrop(Canvas canvas) {
+            RectF area = cropOnScreen();
+            guide.setColor(0x990f0d0a);
+            canvas.drawRect(shown.left, shown.top, shown.right, area.top, guide);
+            canvas.drawRect(shown.left, area.bottom, shown.right, shown.bottom, guide);
+            canvas.drawRect(shown.left, area.top, area.left, area.bottom, guide);
+            canvas.drawRect(area.right, area.top, shown.right, area.bottom, guide);
+            guide.setStrokeWidth(dp(1));
+            guide.setColor(0x97ffffff);
+            for (int i = 1; i < 3; i++) {
+                float x = area.left + area.width() * i / 3;
+                float y = area.top + area.height() * i / 3;
+                canvas.drawLine(x, area.top, x, area.bottom, guide);
+                canvas.drawLine(area.left, y, area.right, y, guide);
+            }
+            guide.setColor(Color.WHITE);
+            guide.setStyle(Paint.Style.STROKE);
+            guide.setStrokeWidth(dp(2));
+            canvas.drawRect(area, guide);
+            guide.setStyle(Paint.Style.FILL);
+            for (float x : new float[]{area.left, area.right}) {
+                for (float y : new float[]{area.top, area.bottom}) canvas.drawCircle(x, y, dp(5), guide);
+            }
+        }
+
+        private RectF cropOnScreen() {
+            return new RectF(shown.left + edit.crop.left * shown.width(), shown.top + edit.crop.top * shown.height(),
+                    shown.left + edit.crop.right * shown.width(), shown.top + edit.crop.bottom * shown.height());
+        }
+
+        @Override public boolean onTouchEvent(android.view.MotionEvent event) {
+            if (busy || photo == null) return false;
+            if (tab == RETOUCH) return brushTouch(event);
+            if (tab == FRAME && edit.frame == PhotoEdit.ROUND_FRAME) return circleTouch(event);
+            if (!isCropping() && !isCorrecting() && (tab != CAPTION || edit.caption.isEmpty())) return false;
+            float x = event.getX(), y = event.getY();
+            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                sx = x;
+                sy = y;
+                moved = false;
+                if (tab == CAPTION) return shown.contains(x, y);
+                if (isCorrecting()) {
+                    PaperCorrection corners = guideCorners();
+                    for (int i = 0; i < 4; i++) {
+                        if (Math.hypot(x - screenX(corners, i), y - screenY(corners, i)) < dp(30)) {
+                            handle = i;
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                RectF area = cropOnScreen();
+                int margin = dp(25);
+                RectF near = new RectF(area);
+                near.inset(-margin, -margin);
+                if (!near.contains(x, y)) return false;
+                handle = 0;
+                if (Math.abs(x - area.left) < margin) handle |= 1;
+                else if (Math.abs(x - area.right) < margin) handle |= 2;
+                if (Math.abs(y - area.top) < margin) handle |= 4;
+                else if (Math.abs(y - area.bottom) < margin) handle |= 8;
+                initialCrop.set(edit.crop);
+                return true;
+            }
+            if (event.getActionMasked() == MotionEvent.ACTION_UP ||
+                    event.getActionMasked() == MotionEvent.ACTION_CANCEL) return true;
+            if (event.getActionMasked() != MotionEvent.ACTION_MOVE) return true;
+            if (isCorrecting()) {
+                if (!moved && Math.hypot(x - sx, y - sy) < dp(3)) return true;
+                PaperCorrection corners = guideCorners();
+                PaperCorrection next = corners.move(handle, (x - shown.left) / shown.width(), (y - shown.top) / shown.height());
+                if (corners == next) return true;
+                if (!moved && beforeAuto == null) checkpoint();
+                moved = true;
+                edit.correction = next;
+                edit.crop.set(0, 0, 1, 1);
+                if (beforeAuto != null) setAutoApplyEnabled();
+                invalidate();
+                return true;
+            }
+            if (!moved) {
+                if (Math.hypot(x - sx, y - sy) < dp(3)) return true;
+                checkpoint();
+                moved = true;
+            }
+            if (tab == CAPTION) {
+                edit.textX = PhotoEdit.clamp((x - shown.left) / shown.width(), 0, 1);
+                edit.textY = PhotoEdit.clamp((y - shown.top) / shown.height(), 0, 1);
+            } else {
+                float dx = (x - sx) / shown.width(), dy = (y - sy) / shown.height();
+                edit.crop.set(initialCrop);
+                if (handle == 0) {
+                    edit.crop.offset(PhotoEdit.clamp(dx, -edit.crop.left, 1 - edit.crop.right),
+                            PhotoEdit.clamp(dy, -edit.crop.top, 1 - edit.crop.bottom));
+                }
+                if ((handle & 1) > 0) edit.crop.left = PhotoEdit.clamp(initialCrop.left + dx, 0, initialCrop.right - .06f);
+                if ((handle & 2) > 0) edit.crop.right = PhotoEdit.clamp(initialCrop.right + dx, initialCrop.left + .06f, 1);
+                if ((handle & 4) > 0) edit.crop.top = PhotoEdit.clamp(initialCrop.top + dy, 0, initialCrop.bottom - .06f);
+                if ((handle & 8) > 0) edit.crop.bottom = PhotoEdit.clamp(initialCrop.bottom + dy, initialCrop.top + .06f, 1);
+                TextView size = panel.findViewWithTag("cropSize");
+                if (size != null) size.setText(cropDimensions());
+            }
+            invalidate();
+            return true;
+        }
+
+        private boolean circleTouch(MotionEvent event) {
+            RectF crop = edit.photoRect(photo);
+            float x = event.getX(), y = event.getY();
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    float centerY = shown.top + shown.width() / 2;
+                    if (Math.hypot(x - shown.centerX(), y - centerY) > edit.circleRadius(crop) * displayScale) return false;
+                    sx = x;
+                    sy = y;
+                    initialCircleX = edit.circleCenterX(crop);
+                    initialCircleY = edit.circleCenterY(crop);
+                    moved = false;
+                    pinched = false;
+                    break;
+                case MotionEvent.ACTION_POINTER_DOWN:
+                    if (event.getPointerCount() == 2) startCirclePinch(event, crop);
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    if (pinched) {
+                        if (event.getPointerCount() == 2) moveCirclePinch(event, crop);
+                        return true;
+                    }
+                    if (!moved) {
+                        if (Math.hypot(x - sx, y - sy) < dp(3)) return true;
+                        checkpoint();
+                        moved = true;
+                    }
+                    float scale = displayScale * edit.circleScale();
+                    positionCircle(crop, initialCircleX - (x - sx) / scale, initialCircleY - (y - sy) / scale);
+                    invalidate();
+                    break;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    if (pinched) updatePanel();
+                    pinched = false;
+                    break;
+            }
+            return true;
+        }
+
+        private void startCirclePinch(MotionEvent event, RectF crop) {
+            if (!moved) checkpoint();
+            pinched = true;
+            moved = true;
+            pinchSpan = Math.max(1, pointerSpan(event));
+            pinchZoom = edit.circleZoom;
+            float scale = displayScale * edit.circleScale();
+            pinchSourceX = edit.circleCenterX(crop) + (midpointX(event) - shown.centerX()) / scale;
+            pinchSourceY = edit.circleCenterY(crop) + (midpointY(event) - shown.top - shown.width() / 2) / scale;
+        }
+
+        private void moveCirclePinch(MotionEvent event, RectF crop) {
+            edit.circleZoom = Math.round(PhotoEdit.clamp(pinchZoom * pointerSpan(event) / pinchSpan,
+                    PhotoEdit.MIN_CIRCLE_ZOOM, PhotoEdit.MAX_CIRCLE_ZOOM));
+            float scale = displayScale * edit.circleScale();
+            positionCircle(crop, pinchSourceX - (midpointX(event) - shown.centerX()) / scale,
+                    pinchSourceY - (midpointY(event) - shown.top - shown.width() / 2) / scale);
+            invalidate();
+        }
+
+        private float pointerSpan(MotionEvent event) {
+            return (float) Math.hypot(event.getX(0) - event.getX(1), event.getY(0) - event.getY(1));
+        }
+
+        private float midpointX(MotionEvent event) { return (event.getX(0) + event.getX(1)) / 2; }
+        private float midpointY(MotionEvent event) { return (event.getY(0) + event.getY(1)) / 2; }
+
+        private void positionCircle(RectF crop, float x, float y) {
+            float radius = edit.circleRadius(crop) / edit.circleScale();
+            edit.circleX = (PhotoEdit.clamp(x, crop.left + radius, crop.right - radius) - crop.left) / crop.width();
+            edit.circleY = (PhotoEdit.clamp(y, crop.top + radius, crop.bottom - radius) - crop.top) / crop.height();
+        }
+
+        private boolean brushTouch(MotionEvent event) {
+            float x = event.getX(), y = event.getY();
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    if (!shown.contains(x, y)) return false;
+                    sx = x;
+                    sy = y;
+                    brush.reset();
+                    brush.moveTo(x, y);
+                    brush.lineTo(x + .08f, y);
+                    brushing = true;
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    if (!brushing) return false;
+                    for (int i = 0; i < event.getHistorySize(); i++) {
+                        addBrushPoint(event.getHistoricalX(i), event.getHistoricalY(i));
+                    }
+                    addBrushPoint(x, y);
+                    break;
+                case MotionEvent.ACTION_UP:
+                    if (!brushing) return false;
+                    addBrushPoint(x, y);
+                    float[] center = {sx, sy, sx + dp(brushSize), sy};
+                    screenToSource.mapPoints(center);
+                    float diameter = (float) Math.hypot(center[2] - center[0], center[3] - center[1]);
+                    Path source = new Path();
+                    brush.transform(screenToSource, source);
+                    brushing = false;
+                    repair(source, PhotoEdit.clamp(diameter, 2, Math.max(photo.getWidth(), photo.getHeight()) * .16f));
+                    break;
+                case MotionEvent.ACTION_CANCEL:
+                    brushing = false;
+                    break;
+            }
+            invalidate();
+            return true;
+        }
+
+        private void addBrushPoint(float x, float y) {
+            brush.lineTo(PhotoEdit.clamp(x, shown.left, shown.right), PhotoEdit.clamp(y, shown.top, shown.bottom));
+        }
+    }
+}
