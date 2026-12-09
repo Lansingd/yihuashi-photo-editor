@@ -402,8 +402,9 @@ public final class MainActivity extends Activity {
     private void showHome() {
         photo = null;
         preview = null;
+        LinearLayout home = column();
+        home.setBackgroundColor(PAPER);
         page = column();
-        page.setBackgroundColor(PAPER);
         page.setPadding(dp(28), dp(24), dp(28), dp(24));
         page.setGravity(Gravity.CENTER);
         ImageView logo = new ImageView(this);
@@ -418,26 +419,14 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams action = new LinearLayout.LayoutParams(dp(196), dp(51));
         action.topMargin = dp(27);
         page.addView(open, action);
-        TextView about = button("关于与版权", false, this::showAbout);
-        LinearLayout.LayoutParams details = new LinearLayout.LayoutParams(dp(126), dp(42));
-        details.topMargin = dp(9);
-        page.addView(about, details);
-        setContentView(page);
-    }
-
-    private void showAbout() {
-        String version;
-        try {
-            version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
-        } catch (android.content.pm.PackageManager.NameNotFoundException impossible) {
-            version = "";
-        }
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.app_name)
-                .setMessage("版本 " + version + "\n\n" + getString(R.string.copyright_notice)
-                        + "\n\n内置字体依其各自的 SIL 开放字体许可证使用。")
-                .setPositiveButton("完成", null)
-                .show();
+        home.addView(page, new LinearLayout.LayoutParams(-1, 0, 1));
+        TextView copyright = label(getString(R.string.copyright_notice), 11, INK, false);
+        copyright.setGravity(Gravity.CENTER);
+        copyright.setAlpha(.5f);
+        LinearLayout.LayoutParams footer = new LinearLayout.LayoutParams(-1, -2);
+        footer.setMargins(dp(16), 0, dp(16), dp(18));
+        home.addView(copyright, footer);
+        setContentView(home);
     }
 
     private void showEditor() {
