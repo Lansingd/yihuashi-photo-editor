@@ -41,15 +41,21 @@ public final class MainActivity extends Activity {
     private static final DateTimeFormatter FILE_DATE = DateTimeFormatter.ofPattern("yy-M-d", Locale.ROOT);
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final ExecutorService updateWorker = Executors.newSingleThreadExecutor();
     private final ArrayDeque<PhotoEdit> undoStack = new ArrayDeque<>();
     private final ArrayDeque<PhotoEdit> redoStack = new ArrayDeque<>();
     private final Typeface[] typefaces = new Typeface[PhotoEdit.FONT_NAMES.length];
     private PhotoEdit edit = new PhotoEdit();
-    private PhotoEdit beforeAuto, autoUndo, autoRedo;
+    private PhotoEdit beforeTool, beforeAuto, autoUndo, autoRedo;
     private Bitmap photo, gallery;
     private String savedFilename;
     private LinearLayout page, toolbar, panel, tabs, shortcuts;
     private CanvasView preview;
+    private GalleryHome home;
+    private ReleaseUpdate availableUpdate;
+    private AlertDialog versionDialog;
+    private String version;
+    private boolean checkingUpdate;
     private TextView title, undo, redo, save, pick, undoAuto, autoApply;
     private int tab, tone, editTool, savedCount;
     private int beforeAutoTab, beforeAutoTool, autoUndoTab, autoUndoTool;
@@ -64,8 +70,14 @@ public final class MainActivity extends Activity {
             getWindow().setNavigationBarContrastEnforced(false);
         }
         typefaces[0] = Typeface.DEFAULT;
+        try {
+            version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (android.content.pm.PackageManager.NameNotFoundException impossible) {
+            throw new IllegalStateException(impossible);
+        }
         showHome();
         openIntent(getIntent());
+        checkForUpdate();
     }
 
     @Override protected void onNewIntent(Intent intent) {
@@ -76,6 +88,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         worker.shutdown();
+        updateWorker.shutdownNow();
         super.onDestroy();
     }
 
@@ -119,6 +132,10 @@ public final class MainActivity extends Activity {
 
     @Override public void onBackPressed() {
         if (busy) return;
+        if (beforeTool != null) {
+            finishTool(false);
+            return;
+        }
         if (beforeAuto != null) {
             cancelAuto();
             return;
@@ -154,7 +171,7 @@ public final class MainActivity extends Activity {
                     if (isDestroyed()) return;
                     photo = decoded;
                     edit = nextPhotoStyle();
-                    beforeAuto = autoUndo = autoRedo = null;
+                    beforeTool = beforeAuto = autoUndo = autoRedo = null;
                     undoStack.clear();
                     redoStack.clear();
                     tab = EDIT;
@@ -176,7 +193,7 @@ public final class MainActivity extends Activity {
     }
 
     private void savePhoto() {
-        if (photo == null || busy || beforeAuto != null) return;
+        if (photo == null || busy || beforeAuto != null || beforeTool != null) return;
         if (savedFilename != null && !dirty) {
             showSaved();
             return;
@@ -244,18 +261,23 @@ public final class MainActivity extends Activity {
     }
 
     private void autoEdit() {
-        if (photo == null || busy || beforeAuto != null) return;
+        if (photo == null || busy || beforeAuto != null || beforeTool != null) return;
         busy = true;
         showStatus("正在识别画纸…");
         Bitmap input = photo;
+        PhotoEdit settings = edit.copy();
         worker.execute(() -> {
             PaperCorrection found = null;
             Bitmap preview = input;
             try {
-                float scale = Math.min(1, 640f / Math.max(input.getWidth(), input.getHeight()));
-                int width = Math.max(1, Math.round(input.getWidth() * scale));
-                int height = Math.max(1, Math.round(input.getHeight() * scale));
-                preview = Bitmap.createScaledBitmap(input, width, height, true);
+                float inputWidth = settings.inputWidth(input), inputHeight = settings.inputHeight(input);
+                float scale = Math.min(1, 640f / Math.max(inputWidth, inputHeight));
+                int width = Math.max(1, Math.round(inputWidth * scale));
+                int height = Math.max(1, Math.round(inputHeight * scale));
+                preview = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+                Canvas canvas = new Canvas(preview);
+                canvas.scale(width / inputWidth, height / inputHeight);
+                settings.drawInput(canvas, input, false, new Paint(Paint.FILTER_BITMAP_FLAG));
                 int[] pixels = new int[width * height];
                 preview.getPixels(pixels, 0, width, 0, 0, width, height);
                 found = PaperCorrection.fromDetectedCorners(PaperEdgeDetector.detect(pixels, width, height));
@@ -321,6 +343,7 @@ public final class MainActivity extends Activity {
         autoUndoGuidePreview = beforeAutoGuidePreview;
         beforeAutoDirty = dirty;
         beforeAuto = null;
+        edit.applyGeometry(photo);
         addUndo(autoUndo);
         tab = FRAME;
         updatePanel();
@@ -407,11 +430,14 @@ public final class MainActivity extends Activity {
         photo = null;
         preview = null;
         if (gallery == null) gallery = BitmapFactory.decodeResource(getResources(), R.drawable.studio_gallery);
-        GalleryHome home = new GalleryHome(this, gallery, typeface(1), this::pickPhoto, this::showPrivacy);
+        home = new GalleryHome(this, gallery, typeface(1), version, this::pickPhoto, this::showPrivacy, this::showVersion);
+        home.showUpdate(availableUpdate);
         setStudioContent(home, GalleryHome.WALL_TOP, GalleryHome.WALL_BOTTOM);
     }
 
     private void showEditor() {
+        home = null;
+        if (versionDialog != null) versionDialog.dismiss();
         page = column();
         page.setBackgroundColor(PAPER);
         toolbar = row();
@@ -428,8 +454,8 @@ public final class MainActivity extends Activity {
         redo = button("重做", false, () -> history(redoStack, undoStack));
         redo.setContentDescription("重做");
         toolbar.addView(redo, new LinearLayout.LayoutParams(dp(43), dp(39)));
-        save = button("保存", true, this::savePhoto);
-        toolbar.addView(save, new LinearLayout.LayoutParams(dp(58), dp(38)));
+        save = button("保存成品", true, this::savePhoto);
+        toolbar.addView(save, new LinearLayout.LayoutParams(dp(75), dp(38)));
         page.addView(toolbar, new LinearLayout.LayoutParams(-1, dp(55)));
         preview = new CanvasView();
         page.addView(preview, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -464,6 +490,57 @@ public final class MainActivity extends Activity {
                 .show();
     }
 
+    private void showVersion() {
+        String notes = getString(R.string.version_notes);
+        if (availableUpdate != null) notes += "\n\nGitHub 已发布 " + availableUpdate.tag;
+        versionDialog = new AlertDialog.Builder(this)
+                .setTitle("当前版本 v" + version)
+                .setMessage(notes)
+                .setNegativeButton("关闭", null)
+                .setPositiveButton("检查更新", null)
+                .create();
+        versionDialog.setOnDismissListener(dialog -> versionDialog = null);
+        versionDialog.show();
+        updateVersionDialog();
+        versionDialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            if (availableUpdate == null) {
+                checkForUpdate();
+            } else {
+                try {
+                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(availableUpdate.releaseUrl())));
+                } catch (ActivityNotFoundException missingBrowser) {
+                    Toast.makeText(this, "请用浏览器打开 GitHub 发布页", Toast.LENGTH_SHORT).show();
+                }
+            }
+        });
+    }
+
+    private void updateVersionDialog() {
+        if (versionDialog == null) return;
+        Button action = versionDialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        action.setText(availableUpdate != null ? "前往下载" : checkingUpdate ? "正在检查…" : "检查更新");
+        action.setEnabled(!checkingUpdate || availableUpdate != null);
+        String notes = getString(R.string.version_notes);
+        if (availableUpdate != null) notes += "\n\nGitHub 已发布 " + availableUpdate.tag;
+        versionDialog.setMessage(notes);
+    }
+
+    private void checkForUpdate() {
+        if (checkingUpdate) return;
+        checkingUpdate = true;
+        updateVersionDialog();
+        updateWorker.execute(() -> {
+            ReleaseUpdate update = ReleaseUpdate.check(version);
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                checkingUpdate = false;
+                availableUpdate = update;
+                if (home != null) home.showUpdate(update);
+                updateVersionDialog();
+            });
+        });
+    }
+
     private void setStudioContent(View content, int topColor, int bottomColor) {
         if (android.os.Build.VERSION.SDK_INT < 35) {
             getWindow().setStatusBarColor(topColor);
@@ -486,11 +563,11 @@ public final class MainActivity extends Activity {
 
     private void showStatus(String text) {
         if (title != null) title.setText(text);
-        if (save != null && photo != null) save.setEnabled(!busy && beforeAuto == null);
+        if (save != null && photo != null) save.setEnabled(!busy && beforeAuto == null && beforeTool == null);
     }
 
     private void checkpoint() {
-        addUndo(edit.copy());
+        if (beforeTool == null) addUndo(edit.copy());
     }
 
     private void addUndo(PhotoEdit previous) {
@@ -525,8 +602,13 @@ public final class MainActivity extends Activity {
 
     private void updateActions() {
         if (undo == null) return;
-        boolean reviewing = beforeAuto != null;
-        pick.setEnabled(!reviewing);
+        boolean manual = beforeTool != null;
+        boolean reviewing = beforeAuto != null || manual;
+        pick.setVisibility(manual ? View.GONE : View.VISIBLE);
+        save.setVisibility(reviewing ? View.GONE : View.VISIBLE);
+        undo.setVisibility(manual ? View.GONE : View.VISIBLE);
+        redo.setVisibility(manual ? View.GONE : View.VISIBLE);
+        pick.setEnabled(!reviewing && !busy);
         shortcuts.setVisibility(reviewing ? View.GONE : View.VISIBLE);
         undoAuto.setVisibility(!reviewing && autoUndo != null && undoStack.peek() == autoUndo ? View.VISIBLE : View.GONE);
         undo.setEnabled(!reviewing && !undoStack.isEmpty());
@@ -547,7 +629,7 @@ public final class MainActivity extends Activity {
         panel.removeAllViews();
         tabs.removeAllViews();
         preview.setContentDescription("照片预览");
-        tabs.setVisibility(beforeAuto == null ? View.VISIBLE : View.GONE);
+        tabs.setVisibility(beforeAuto == null && beforeTool == null ? View.VISIBLE : View.GONE);
         if (beforeAuto != null) {
             panel.addView(label(correctionPreview ? "核对画纸是否裁完整" : "拖动四角对齐画纸边缘",
                     14, INK, true), new LinearLayout.LayoutParams(-1, dp(35)));
@@ -564,6 +646,16 @@ public final class MainActivity extends Activity {
             preview.invalidate();
             return;
         }
+        if (beforeTool != null) {
+            showEditTools();
+            LinearLayout actions = row();
+            addSmallButton(actions, "×  取消", false, () -> finishTool(false)).setContentDescription("取消当前步骤");
+            addSmallButton(actions, "✓  应用", true, () -> finishTool(true)).setContentDescription("应用当前步骤");
+            panel.addView(actions, new LinearLayout.LayoutParams(-1, dp(48)));
+            updateActions();
+            preview.invalidate();
+            return;
+        }
         for (int i = 0; i < TABS.length; i++) {
             int index = i;
             tabs.addView(button(TABS[i], i == tab, () -> {
@@ -573,7 +665,7 @@ public final class MainActivity extends Activity {
         }
         switch (tab) {
             case EDIT:
-                showEditTools();
+                choices(EDIT_TOOLS, -1, this::startTool);
                 break;
             case TONE:
                 choices(TONES, tone, index -> { tone = index; updatePanel(); });
@@ -619,12 +711,31 @@ public final class MainActivity extends Activity {
         autoApply.setAlpha(hasCorners ? 1 : .40f);
     }
 
+    private void startTool(int index) {
+        beforeTool = edit;
+        edit = edit.copy();
+        editTool = index;
+        correctionPreview = false;
+        showStatus(EDIT_TOOLS[index]);
+        updatePanel();
+    }
+
+    private void finishTool(boolean apply) {
+        if (beforeTool == null) return;
+        PhotoEdit previous = beforeTool;
+        beforeTool = null;
+        correctionPreview = false;
+        if (apply && edit.hasDraftGeometry()) {
+            edit.applyGeometry(photo);
+            addUndo(previous);
+        } else {
+            edit = previous;
+        }
+        showStatus(batchStatus());
+        updatePanel();
+    }
+
     private void showEditTools() {
-        choices(EDIT_TOOLS, editTool, index -> {
-            editTool = index;
-            correctionPreview = false;
-            updatePanel();
-        });
         if (editTool == ROTATE) {
             slider("微调角度", -450, 450, Math.round(edit.angle * 10), true, value -> edit.angle = value / 10f);
             choices(new String[]{"左转 90°", "右转 90°", "重置角度"}, -1, index -> change(() -> {
@@ -869,6 +980,7 @@ public final class MainActivity extends Activity {
 
     private final class CanvasView extends View {
         private final Paint guide = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final PathEffect rotationDashes = new DashPathEffect(new float[]{dp(6), dp(4)}, 0);
         private final Paint pixels = new Paint(Paint.FILTER_BITMAP_FLAG);
         private final RectF shown = new RectF();
         private final RectF initialCrop = new RectF();
@@ -894,10 +1006,11 @@ public final class MainActivity extends Activity {
             if (photo == null) return;
             boolean crop = isCropping();
             boolean correct = isCorrecting();
-            RectF area = correct ? new RectF(0, 0, photo.getWidth(), photo.getHeight())
+            boolean rotate = beforeTool != null && editTool == ROTATE;
+            RectF area = correct ? new RectF(0, 0, edit.inputWidth(photo), edit.inputHeight(photo))
                     : crop ? new RectF(0, 0, edit.width(photo), edit.height(photo))
-                    : tab == RETOUCH ? edit.photoRect(photo) : edit.outputRect(photo);
-            int padding = dp(crop || correct ? 44 : 24);
+                    : beforeTool != null || tab == RETOUCH ? edit.photoRect(photo) : edit.outputRect(photo);
+            int padding = dp(beforeTool != null || correct ? 44 : 24);
             displayScale = Math.max(.01f, Math.min((getWidth() - padding) / area.width(),
                     (getHeight() - dp(22)) / area.height()));
             float width = area.width() * displayScale, height = area.height() * displayScale;
@@ -909,8 +1022,8 @@ public final class MainActivity extends Activity {
             canvas.scale(displayScale, displayScale);
             canvas.translate(-area.left, -area.top);
             if (correct) {
-                edit.original(canvas, photo, true, pixels);
-            } else if (crop || tab == RETOUCH) {
+                edit.drawInput(canvas, photo, true, pixels);
+            } else if (beforeTool != null || tab == RETOUCH) {
                 edit.image(canvas, photo, true, pixels);
             } else {
                 edit.render(canvas, photo, typeface(edit.font), true);
@@ -918,12 +1031,36 @@ public final class MainActivity extends Activity {
             canvas.restore();
             if (crop) drawCrop(canvas);
             if (correct) drawCorrection(canvas);
+            if (rotate) drawRotationGuide(canvas);
             if (tab == RETOUCH) updateBrushTransform(area);
             if (brushing) drawBrush(canvas);
         }
 
-        private boolean isCropping() { return tab == EDIT && editTool == CROP; }
-        private boolean isCorrecting() { return tab == EDIT && editTool == CORRECT && !correctionPreview; }
+        private boolean isCropping() { return beforeTool != null && editTool == CROP; }
+        private boolean isCorrecting() {
+            return (beforeAuto != null || beforeTool != null && editTool == CORRECT) && !correctionPreview;
+        }
+
+        private void drawRotationGuide(Canvas canvas) {
+            RectF grid = new RectF(shown);
+            grid.inset(dp(3), dp(3));
+            if (grid.isEmpty()) return;
+            guide.setStyle(Paint.Style.STROKE);
+            guide.setPathEffect(rotationDashes);
+            guide.setColor(0xaaffffff);
+            guide.setStrokeWidth(dp(1.5f));
+            canvas.drawRect(grid, guide);
+            guide.setColor(0x77ffffff);
+            guide.setStrokeWidth(dp(1));
+            for (int i = 1; i < 3; i++) {
+                float x = grid.left + grid.width() * i / 3;
+                float y = grid.top + grid.height() * i / 3;
+                canvas.drawLine(x, grid.top, x, grid.bottom, guide);
+                canvas.drawLine(grid.left, y, grid.right, y, guide);
+            }
+            guide.setPathEffect(null);
+            guide.setStyle(Paint.Style.FILL);
+        }
 
         private void updateBrushTransform(RectF area) {
             Matrix sourceToScreen = edit.sourceTransform(photo);
@@ -998,8 +1135,8 @@ public final class MainActivity extends Activity {
             canvas.save();
             canvas.translate(x, y);
             canvas.scale(displayScale * 3.5f, displayScale * 3.5f);
-            canvas.translate(-corners.x(handle) * photo.getWidth(), -corners.y(handle) * photo.getHeight());
-            edit.original(canvas, photo, true, pixels);
+            canvas.translate(-corners.x(handle) * edit.inputWidth(photo), -corners.y(handle) * edit.inputHeight(photo));
+            edit.drawInput(canvas, photo, true, pixels);
             canvas.restore();
             drawLoupeCross(canvas, x, y, INK, dp(3));
             drawLoupeCross(canvas, x, y, GOLD, dp(1));
@@ -1133,7 +1270,6 @@ public final class MainActivity extends Activity {
                         PaperCorrection next = corners.move(handle, cornerStartX + (x - sx) / shown.width(),
                                 cornerStartY + (y - sy) / shown.height());
                         if (corners != next) {
-                            if (!moved && beforeAuto == null) checkpoint();
                             moved = true;
                             edit.correction = next;
                             edit.crop.set(0, 0, 1, 1);

@@ -11,6 +11,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 
 final class GalleryHome extends ViewGroup {
@@ -19,7 +20,8 @@ final class GalleryHome extends ViewGroup {
     private static final int TEXT = 0xff3a291a;
     private static final int WALL_AT_FADE = 0xfff0e0ce;
 
-    private final TextView heading, copyright, privacy;
+    private final TextView heading, publisher, version, update;
+    private final LinearLayout footerLinks;
     private final Button open;
     private final Drawable photoIcon;
     private final Bitmap scene;
@@ -28,7 +30,8 @@ final class GalleryHome extends ViewGroup {
     private final BitmapShader galleryShader;
     private float scale, galleryBottom;
 
-    GalleryHome(Context context, Bitmap scene, Typeface serif, Runnable pickPhoto, Runnable showPrivacy) {
+    GalleryHome(Context context, Bitmap scene, Typeface serif, String versionName,
+            Runnable pickPhoto, Runnable showPrivacy, Runnable showVersion) {
         super(context);
         this.scene = scene;
         setWillNotDraw(false);
@@ -65,21 +68,42 @@ final class GalleryHome extends ViewGroup {
         open.setOnClickListener(view -> pickPhoto.run());
         addView(open);
 
-        copyright = new TextView(context);
-        copyright.setText(R.string.copyright_notice);
-        copyright.setTextColor(TEXT);
-        copyright.setTextSize(11);
-        copyright.setAlpha(.5f);
-        copyright.setGravity(Gravity.CENTER);
-        addView(copyright);
+        publisher = new TextView(context);
+        publisher.setText(R.string.publisher_notice);
+        publisher.setTextColor(TEXT);
+        publisher.setTextSize(11);
+        publisher.setAlpha(.5f);
+        publisher.setGravity(Gravity.CENTER);
+        publisher.setPadding(dp(12), 0, dp(12), 0);
+        addView(publisher);
 
-        privacy = new TextView(context);
-        privacy.setText(R.string.privacy_title);
-        privacy.setTextColor(0xff69554a);
-        privacy.setTextSize(11);
-        privacy.setGravity(Gravity.CENTER);
-        privacy.setOnClickListener(view -> showPrivacy.run());
-        addView(privacy);
+        footerLinks = new LinearLayout(context);
+        TextView privacy = link(getResources().getString(R.string.privacy_title), showPrivacy);
+        version = link("v" + versionName, showVersion);
+        footerLinks.addView(privacy, new LinearLayout.LayoutParams(0, -1, 1));
+        footerLinks.addView(version, new LinearLayout.LayoutParams(0, -1, 1));
+        addView(footerLinks);
+
+        update = link("", showVersion);
+        update.setTextColor(0xff704510);
+        update.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        update.setVisibility(GONE);
+        addView(update);
+    }
+
+    private TextView link(String text, Runnable action) {
+        TextView link = new TextView(getContext());
+        link.setText(text);
+        link.setTextColor(0xff69554a);
+        link.setTextSize(11);
+        link.setGravity(Gravity.CENTER);
+        link.setOnClickListener(view -> action.run());
+        return link;
+    }
+
+    void showUpdate(ReleaseUpdate release) {
+        update.setText(release == null ? "" : "发现新版本 " + release.tag + "  ›");
+        update.setVisibility(release == null ? GONE : VISIBLE);
     }
 
     @Override protected void onMeasure(int widthSpec, int heightSpec) {
@@ -102,8 +126,9 @@ final class GalleryHome extends ViewGroup {
         open.setPaddingRelative(sidePadding, 0, sidePadding, 0);
         open.measure(exact(actionWidth), exact(actionHeight));
 
-        copyright.measure(exact(width), exact(dp(27)));
-        privacy.measure(exact(dp(104)), exact(dp(44)));
+        publisher.measure(exact(width), MeasureSpec.UNSPECIFIED);
+        footerLinks.measure(exact(Math.min(width, dp(184))), exact(dp(44)));
+        update.measure(exact(Math.min(width, dp(260))), exact(dp(44)));
     }
 
     @Override protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
@@ -135,8 +160,11 @@ final class GalleryHome extends ViewGroup {
         center(heading, .58f * height);
         center(open, .757f * height);
         int footer = Math.max(Math.round(.92f * height), height - dp(75));
-        center(copyright, footer - dp(14));
-        center(privacy, Math.min(footer + dp(15), height - dp(22)));
+        center(publisher, footer - dp(14) - Math.max(0, publisher.getMeasuredHeight() - dp(27)) / 2f);
+        center(footerLinks, Math.min(footer + dp(15), height - dp(22)));
+        if (update.getVisibility() == VISIBLE) {
+            center(update, Math.min(.85f * height, footer - dp(30) - publisher.getMeasuredHeight() / 2f));
+        }
     }
 
     private void center(View child, float y) {

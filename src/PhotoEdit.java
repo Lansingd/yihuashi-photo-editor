@@ -26,6 +26,7 @@ final class PhotoEdit {
     int quarterTurns;
     float angle;
     PaperCorrection correction;
+    private GeometryStep geometry;
     final List<RetouchPatch> retouches = new ArrayList<>();
     final RectF crop = new RectF(0, 0, 1, 1);
     int exposure, brightness, contrast, saturation, warmth;
@@ -45,6 +46,7 @@ final class PhotoEdit {
         copy.quarterTurns = quarterTurns;
         copy.angle = angle;
         copy.correction = correction;
+        copy.geometry = geometry;
         copy.retouches.addAll(retouches);
         copy.crop.set(crop);
         copy.exposure = exposure;
@@ -66,8 +68,16 @@ final class PhotoEdit {
         return copy;
     }
 
-    private int paperWidth(Bitmap photo) { return correction == null ? photo.getWidth() : correction.width(photo); }
-    private int paperHeight(Bitmap photo) { return correction == null ? photo.getHeight() : correction.height(photo); }
+    float inputWidth(Bitmap photo) { return geometry == null ? photo.getWidth() : geometry.width; }
+    float inputHeight(Bitmap photo) { return geometry == null ? photo.getHeight() : geometry.height; }
+
+    private float paperWidth(Bitmap photo) {
+        return correction == null ? inputWidth(photo) : correction.width(inputWidth(photo), inputHeight(photo));
+    }
+
+    private float paperHeight(Bitmap photo) {
+        return correction == null ? inputHeight(photo) : correction.height(inputWidth(photo), inputHeight(photo));
+    }
 
     float width(Bitmap photo) { return quarterTurns % 2 == 0 ? paperWidth(photo) : paperHeight(photo); }
     float height(Bitmap photo) { return quarterTurns % 2 == 0 ? paperHeight(photo) : paperWidth(photo); }
@@ -93,8 +103,13 @@ final class PhotoEdit {
         return Math.min(picture.width(), picture.height()) * ratio * frameWidth / 100f;
     }
 
-    private Matrix rotation(Bitmap photo, int paperWidth, int paperHeight) {
-        float width = width(photo), height = height(photo);
+    private Matrix draftTransform(Bitmap photo) {
+        float paperWidth = paperWidth(photo), paperHeight = paperHeight(photo);
+        float width = paperWidth, height = paperHeight;
+        if (quarterTurns % 2 != 0) {
+            width = paperHeight;
+            height = paperWidth;
+        }
         double radians = Math.toRadians(angle);
         float sine = (float) Math.abs(Math.sin(radians));
         float cosine = (float) Math.abs(Math.cos(radians));
@@ -104,31 +119,70 @@ final class PhotoEdit {
         transform.postScale(zoom, zoom);
         transform.postRotate(quarterTurns * 90 + angle);
         transform.postTranslate(width / 2, height / 2);
+        if (correction != null) {
+            transform.preConcat(correction.transform(inputWidth(photo), inputHeight(photo), paperWidth, paperHeight));
+        }
         return transform;
     }
 
     Matrix sourceTransform(Bitmap photo) {
-        int width = paperWidth(photo), height = paperHeight(photo);
-        Matrix transform = rotation(photo, width, height);
-        if (correction != null) transform.preConcat(correction.transform(photo, width, height));
+        Matrix transform = draftTransform(photo);
+        for (GeometryStep step = geometry; step != null; step = step.previous) {
+            transform.preConcat(step.transform);
+        }
         return transform;
     }
 
-    void original(Canvas canvas, Bitmap photo, boolean applyTone, Paint paint) {
+    boolean hasDraftGeometry() {
+        return quarterTurns != 0 || angle != 0 || correction != null || !crop.equals(new RectF(0, 0, 1, 1));
+    }
+
+    void applyGeometry(Bitmap photo) {
+        RectF area = photoRect(photo);
+        Matrix transform = draftTransform(photo);
+        transform.postTranslate(-area.left, -area.top);
+        geometry = new GeometryStep(geometry, transform, area.width(), area.height());
+        quarterTurns = 0;
+        angle = 0;
+        correction = null;
+        crop.set(0, 0, 1, 1);
+    }
+
+    private static final class GeometryStep {
+        final GeometryStep previous;
+        final Matrix transform;
+        final float width, height;
+
+        GeometryStep(GeometryStep previous, Matrix transform, float width, float height) {
+            this.previous = previous;
+            this.transform = transform;
+            this.width = width;
+            this.height = height;
+        }
+    }
+
+    void drawInput(Canvas canvas, Bitmap photo, boolean applyTone, Paint paint) {
+        canvas.save();
+        // Clip each confirmed step in its own coordinates before drawing the original pixels.
+        for (GeometryStep step = geometry; step != null; step = step.previous) {
+            canvas.clipRect(0, 0, step.width, step.height);
+            canvas.concat(step.transform);
+        }
         paint.setColorFilter(applyTone ? tone() : null);
         canvas.drawBitmap(photo, null, new Rect(0, 0, photo.getWidth(), photo.getHeight()), paint);
         for (RetouchPatch patch : retouches) patch.draw(canvas, paint);
+        canvas.restore();
     }
 
     void image(Canvas canvas, Bitmap photo, boolean applyTone, Paint image) {
-        int width = paperWidth(photo), height = paperHeight(photo);
-        canvas.save();
-        canvas.concat(rotation(photo, width, height));
-        if (correction != null) {
-            canvas.clipRect(0, 0, width, height);
-            canvas.concat(correction.transform(photo, width, height));
+        if (!hasDraftGeometry()) {
+            drawInput(canvas, photo, applyTone, image);
+            return;
         }
-        original(canvas, photo, applyTone, image);
+        canvas.save();
+        canvas.clipRect(0, 0, width(photo), height(photo));
+        canvas.concat(draftTransform(photo));
+        drawInput(canvas, photo, applyTone, image);
         canvas.restore();
     }
 
