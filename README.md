@@ -17,13 +17,15 @@
 
 ## 本地构建
 
-使用 Windows PowerShell 7、JDK 17、Android SDK Platform 35 和 Build Tools 35.0.0。设置 `ANDROID_HOME`（或 `ANDROID_SDK_ROOT`）及 `JAVA_HOME` 后，在项目根目录运行构建脚本。
+使用 Windows PowerShell 7、JDK 17、Android SDK Platform 36 和 Build Tools 36.0.0。设置 `ANDROID_HOME`（或 `ANDROID_SDK_ROOT`）及 `JAVA_HOME` 后，在项目根目录运行构建脚本。
 
 ```powershell
 ./build.ps1
 ```
 
 脚本将安装包输出到 `build/`。默认生成未签名的 APK。使用自己的签名文件构建时，设置 `STUDIO_SIGNING_PASSWORD`，并传入 `-SigningKeyStore <path>`。可以通过脚本参数指定 SDK、JDK 或输出目录。
+
+提供 `-BundletoolJar <path>` 时，脚本也会生成并验证 Android App Bundle（`studio-lite.aab`）。
 
 ## 版权
 

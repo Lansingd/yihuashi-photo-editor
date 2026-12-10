@@ -59,6 +59,10 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        if (android.os.Build.VERSION.SDK_INT >= 35) {
+            getWindow().setDecorFitsSystemWindows(false);
+            getWindow().setNavigationBarContrastEnforced(false);
+        }
         typefaces[0] = Typeface.DEFAULT;
         showHome();
         openIntent(getIntent());
@@ -402,15 +406,12 @@ public final class MainActivity extends Activity {
     private void showHome() {
         photo = null;
         preview = null;
-        getWindow().setStatusBarColor(GalleryHome.WALL_TOP);
-        getWindow().setNavigationBarColor(GalleryHome.WALL_BOTTOM);
         if (gallery == null) gallery = BitmapFactory.decodeResource(getResources(), R.drawable.studio_gallery);
-        setContentView(new GalleryHome(this, gallery, typeface(1), this::pickPhoto));
+        GalleryHome home = new GalleryHome(this, gallery, typeface(1), this::pickPhoto, this::showPrivacy);
+        setStudioContent(home, GalleryHome.WALL_TOP, GalleryHome.WALL_BOTTOM);
     }
 
     private void showEditor() {
-        getWindow().setStatusBarColor(PAPER);
-        getWindow().setNavigationBarColor(PAPER);
         page = column();
         page.setBackgroundColor(PAPER);
         toolbar = row();
@@ -450,9 +451,37 @@ public final class MainActivity extends Activity {
         tabs = row();
         tabs.setPadding(dp(5), dp(4), dp(5), dp(4));
         page.addView(tabs, new LinearLayout.LayoutParams(-1, dp(53)));
-        setContentView(page);
+        setStudioContent(page, PAPER, PAPER);
         updatePanel();
         updateActions();
+    }
+
+    private void showPrivacy() {
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.privacy_title)
+                .setMessage(R.string.privacy_summary)
+                .setPositiveButton("关闭", null)
+                .show();
+    }
+
+    private void setStudioContent(View content, int topColor, int bottomColor) {
+        if (android.os.Build.VERSION.SDK_INT < 35) {
+            getWindow().setStatusBarColor(topColor);
+            getWindow().setNavigationBarColor(bottomColor);
+            setContentView(content);
+            return;
+        }
+        FrameLayout safeArea = new FrameLayout(this);
+        safeArea.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{topColor, bottomColor}));
+        safeArea.addView(content, new FrameLayout.LayoutParams(-1, -1));
+        safeArea.setOnApplyWindowInsetsListener((view, insets) -> {
+            Insets safe = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout()
+                    | WindowInsets.Type.ime());
+            view.setPadding(safe.left, safe.top, safe.right, safe.bottom);
+            return WindowInsets.CONSUMED;
+        });
+        setContentView(safeArea);
     }
 
     private void showStatus(String text) {

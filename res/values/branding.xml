@@ -1,5 +1,7 @@
 <resources>
     <string name="app_name">一画室修图</string>
     <string name="copyright_notice">© 2026 一画室 版权所有</string>
+    <string name="privacy_title">隐私政策</string>
+    <string name="privacy_summary">一画室修图由一画室提供。应用无需账号，不含广告或统计 SDK，不收集、上传或共享你的个人数据。\n\n应用只读取你在系统选图器中主动选择的照片，或通过其他应用分享给它的照片。照片与署名都在设备上处理。保存时，会将成品的 JPEG 文件写入系统相册，你可以在相册中删除。边框和署名样式保存在本机，可在系统设置中清除应用数据。\n\n隐私问题可在 GitHub 项目 Lansingd/yihuashi-photo-editor 的 Issues 页面反馈。</string>
     <color name="launcher_background">#FFF8E7</color>
 </resources>

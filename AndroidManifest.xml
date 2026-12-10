@@ -1,8 +1,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.yihuashi.pic" android:versionCode="122514" android:versionName="1.2.4">
-    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="34" />
+    package="com.yihuashi.pic" android:versionCode="122515" android:versionName="1.2.5">
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="36" />
     <application android:label="一画室修图" android:icon="@mipmap/studio_launcher"
-        android:theme="@style/AppTheme" android:allowBackup="false">
+        android:theme="@style/AppTheme" android:allowBackup="false"
+        android:enableOnBackInvokedCallback="false">
         <activity android:name=".MainActivity" android:exported="true" android:label="一画室修图"
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:windowSoftInputMode="adjustResize">

@@ -19,7 +19,7 @@ final class GalleryHome extends ViewGroup {
     private static final int TEXT = 0xff3a291a;
     private static final int WALL_AT_FADE = 0xfff0e0ce;
 
-    private final TextView heading, copyright;
+    private final TextView heading, copyright, privacy;
     private final Button open;
     private final Drawable photoIcon;
     private final Bitmap scene;
@@ -28,7 +28,7 @@ final class GalleryHome extends ViewGroup {
     private final BitmapShader galleryShader;
     private float scale, galleryBottom;
 
-    GalleryHome(Context context, Bitmap scene, Typeface serif, Runnable pickPhoto) {
+    GalleryHome(Context context, Bitmap scene, Typeface serif, Runnable pickPhoto, Runnable showPrivacy) {
         super(context);
         this.scene = scene;
         setWillNotDraw(false);
@@ -72,6 +72,14 @@ final class GalleryHome extends ViewGroup {
         copyright.setAlpha(.5f);
         copyright.setGravity(Gravity.CENTER);
         addView(copyright);
+
+        privacy = new TextView(context);
+        privacy.setText(R.string.privacy_title);
+        privacy.setTextColor(0xff69554a);
+        privacy.setTextSize(11);
+        privacy.setGravity(Gravity.CENTER);
+        privacy.setOnClickListener(view -> showPrivacy.run());
+        addView(privacy);
     }
 
     @Override protected void onMeasure(int widthSpec, int heightSpec) {
@@ -95,6 +103,7 @@ final class GalleryHome extends ViewGroup {
         open.measure(exact(actionWidth), exact(actionHeight));
 
         copyright.measure(exact(width), exact(dp(27)));
+        privacy.measure(exact(dp(104)), exact(dp(44)));
     }
 
     @Override protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
@@ -125,7 +134,9 @@ final class GalleryHome extends ViewGroup {
         int height = bottom - top;
         center(heading, .58f * height);
         center(open, .757f * height);
-        center(copyright, .934f * height);
+        int footer = Math.max(Math.round(.92f * height), height - dp(75));
+        center(copyright, footer - dp(14));
+        center(privacy, Math.min(footer + dp(15), height - dp(22)));
     }
 
     private void center(View child, float y) {
