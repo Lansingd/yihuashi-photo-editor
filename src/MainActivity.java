@@ -609,8 +609,9 @@ public final class MainActivity extends Activity {
         undo.setVisibility(manual ? View.GONE : View.VISIBLE);
         redo.setVisibility(manual ? View.GONE : View.VISIBLE);
         pick.setEnabled(!reviewing && !busy);
-        shortcuts.setVisibility(reviewing ? View.GONE : View.VISIBLE);
-        undoAuto.setVisibility(!reviewing && autoUndo != null && undoStack.peek() == autoUndo ? View.VISIBLE : View.GONE);
+        boolean showShortcuts = !reviewing && tab == EDIT;
+        shortcuts.setVisibility(showShortcuts ? View.VISIBLE : View.GONE);
+        undoAuto.setVisibility(showShortcuts && autoUndo != null && undoStack.peek() == autoUndo ? View.VISIBLE : View.GONE);
         undo.setEnabled(!reviewing && !undoStack.isEmpty());
         undo.setAlpha(undo.isEnabled() ? 1 : .36f);
         redo.setEnabled(!reviewing && !redoStack.isEmpty());
