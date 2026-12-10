@@ -101,9 +101,9 @@ final class GalleryHome extends ViewGroup {
         return link;
     }
 
-    void showUpdate(ReleaseUpdate release) {
-        update.setText(release == null ? "" : "发现新版本 " + release.tag + "  ›");
-        update.setVisibility(release == null ? GONE : VISIBLE);
+    void showUpdate(String text) {
+        update.setText(text);
+        update.setVisibility(text.isEmpty() ? GONE : VISIBLE);
     }
 
     @Override protected void onMeasure(int widthSpec, int heightSpec) {

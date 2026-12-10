@@ -9,20 +9,20 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
-import java.util.Locale;
 
 final class ReleaseUpdate {
     private static final String PROJECT = "Lansingd/yihuashi-photo-editor";
     private static final String API = "https://api.github.com/repos/" + PROJECT + "/releases/latest";
     private static final int MAX_RESPONSE_BYTES = 512 * 1024;
     final String tag;
+    final String downloadUrl, sha256;
+    final long size;
 
-    private ReleaseUpdate(String tag) {
+    private ReleaseUpdate(String tag, String downloadUrl, String sha256, long size) {
         this.tag = tag;
-    }
-
-    String releaseUrl() {
-        return "https://github.com/" + PROJECT + "/releases/tag/" + tag;
+        this.downloadUrl = downloadUrl;
+        this.sha256 = sha256;
+        this.size = size;
     }
 
     static ReleaseUpdate check(String current) {
@@ -60,15 +60,20 @@ final class ReleaseUpdate {
         if (assets == null) return null;
         for (int i = 0; i < assets.length(); i++) {
             JSONObject asset = assets.optJSONObject(i);
-            if (asset != null && "uploaded".equals(asset.optString("state"))
-                    && asset.optString("name").toLowerCase(Locale.ROOT).endsWith(".apk")) {
-                return new ReleaseUpdate(tag);
-            }
+            if (asset == null || !"uploaded".equals(asset.optString("state"))) continue;
+            String name = asset.optString("name");
+            String url = "https://github.com/" + PROJECT + "/releases/download/" + tag + "/" + name;
+            long size = asset.optLong("size");
+            String digest = asset.optString("digest", "");
+            if (!name.matches("(?i)[a-z0-9][a-z0-9._-]*\\.apk")
+                    || !url.equals(asset.optString("browser_download_url")) || size <= 0
+                    || !digest.isEmpty() && !digest.matches("sha256:[a-f0-9]{64}")) continue;
+            return new ReleaseUpdate(tag, url, digest.isEmpty() ? "" : digest.substring(7), size);
         }
         return null;
     }
 
-    private static boolean newer(String tag, String current) {
+    static boolean newer(String tag, String current) {
         String format = "v?[0-9]{1,9}\\.[0-9]{1,9}\\.[0-9]{1,9}";
         if (!tag.matches(format) || !current.matches(format)) return false;
         String[] published = tag.replaceFirst("^v", "").split("\\.");

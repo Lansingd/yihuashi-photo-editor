@@ -2,7 +2,7 @@
     <string name="app_name">一画室修图</string>
     <string name="publisher_notice">开发运营 · 官渡区芽生绘画艺术工作室</string>
     <string name="privacy_title">隐私政策</string>
-    <string name="privacy_summary">一画室修图由官渡区芽生绘画艺术工作室提供。应用无需账号，不含广告或统计 SDK。\n\n应用只读取你在系统选图器中主动选择或通过其他应用分享给它的照片。照片和署名在本机处理，无需上传。保存时，成品 JPEG 写入系统相册。边框和署名样式保存在本机，可在系统设置中清除应用数据。\n\n启动应用或手动检查更新时，应用通过 HTTPS 读取 GitHub 的公开版本信息。GitHub 会收到该请求的 IP 地址等常规连接信息。点击下载时由浏览器打开 GitHub 发布页。\n\n隐私问题可在 GitHub 项目 Lansingd/yihuashi-photo-editor 的 Issues 页面反馈。</string>
-    <string name="version_notes">• 一键修图入口移到「编辑」页，其他工具页腾出更多预览空间。</string>
+    <string name="privacy_summary">一画室修图由官渡区芽生绘画艺术工作室提供。应用无需账号，不含广告或统计 SDK。\n\n应用只读取你在系统选图器中主动选择或通过其他应用分享给它的照片。照片和署名在本机处理，无需上传。保存时，成品 JPEG 写入系统相册。边框和署名样式保存在本机，可在系统设置中清除应用数据。\n\n启动应用或手动检查更新时，应用通过 HTTPS 读取 GitHub 的公开版本信息。GitHub 会收到该请求的 IP 地址等常规连接信息。点击「下载并安装」后，系统从 GitHub 下载安装包。安装需由你在 Android 系统页面确认。\n\n隐私问题可在 GitHub 项目 Lansingd/yihuashi-photo-editor 的 Issues 页面反馈。</string>
+    <string name="version_notes">• 更新可在应用内后台下载，完成后打开安卓安装确认。</string>
     <color name="launcher_background">#FFF8E7</color>
 </resources>

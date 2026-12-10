@@ -1,7 +1,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.yihuashi.pic" android:versionCode="122519" android:versionName="1.2.9">
+    package="com.yihuashi.pic" android:versionCode="122520" android:versionName="1.2.10">
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="36" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <application android:label="一画室修图" android:icon="@mipmap/studio_launcher"
         android:theme="@style/AppTheme" android:allowBackup="false" android:usesCleartextTraffic="false"
         android:enableOnBackInvokedCallback="false">

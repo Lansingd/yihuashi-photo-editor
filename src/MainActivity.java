@@ -2,14 +2,20 @@ package com.yihuashi.pic;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.DownloadManager;
 import android.content.*;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.database.Cursor;
 import android.graphics.*;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import android.text.InputFilter;
 import android.view.*;
 import android.view.inputmethod.InputMethodManager;
@@ -34,6 +40,7 @@ public final class MainActivity extends Activity {
     private static final int DECK = 0xffeee9df;
     private static final int EDIT = 0, TONE = 1, RETOUCH = 2, FRAME = 3, CAPTION = 4;
     private static final int CROP = 0, ROTATE = 1, CORRECT = 2;
+    private static final int ALLOW_INSTALL_SOURCE = 2;
     private static final String[] TABS = {"编辑", "调色", "消除笔", "边框", "署名"};
     private static final String[] EDIT_TOOLS = {"裁剪", "旋转", "矫正"};
     private static final String[] TONES = {"曝光", "亮度", "对比度", "饱和度", "色温"};
@@ -42,6 +49,8 @@ public final class MainActivity extends Activity {
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final ExecutorService updateWorker = Executors.newSingleThreadExecutor();
+    private final Handler updateHandler = new Handler(Looper.getMainLooper());
+    private final Runnable updateTick = this::refreshDownload;
     private final ArrayDeque<PhotoEdit> undoStack = new ArrayDeque<>();
     private final ArrayDeque<PhotoEdit> redoStack = new ArrayDeque<>();
     private final Typeface[] typefaces = new Typeface[PhotoEdit.FONT_NAMES.length];
@@ -54,8 +63,13 @@ public final class MainActivity extends Activity {
     private GalleryHome home;
     private ReleaseUpdate availableUpdate;
     private AlertDialog versionDialog;
+    private ProgressBar updateProgress;
+    private PackageInfo installedPackage;
+    private UpdateDownload updateDownload;
+    private UpdateDownload.State downloadState;
+    private Uri verifiedUpdate;
     private String version;
-    private boolean checkingUpdate;
+    private boolean checkingUpdate, verifyingUpdate, resumed, requestingInstallAccess;
     private TextView title, undo, redo, save, pick, undoAuto, autoApply;
     private int tab, tone, editTool, savedCount;
     private int beforeAutoTab, beforeAutoTool, autoUndoTab, autoUndoTool;
@@ -71,10 +85,17 @@ public final class MainActivity extends Activity {
         }
         typefaces[0] = Typeface.DEFAULT;
         try {
-            version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            installedPackage = getPackageManager().getPackageInfo(getPackageName(), PackageManager.GET_SIGNING_CERTIFICATES);
+            version = installedPackage.versionName;
         } catch (android.content.pm.PackageManager.NameNotFoundException impossible) {
             throw new IllegalStateException(impossible);
         }
+        updateDownload = UpdateDownload.restore(this);
+        if (updateDownload != null && !ReleaseUpdate.newer(updateDownload.tag, version)) {
+            updateDownload.remove();
+            updateDownload = null;
+        }
+        requestingInstallAccess = state != null && state.getBoolean("requestingInstallAccess");
         showHome();
         openIntent(getIntent());
         checkForUpdate();
@@ -87,9 +108,27 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        updateHandler.removeCallbacks(updateTick);
         worker.shutdown();
         updateWorker.shutdownNow();
         super.onDestroy();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        resumed = true;
+        refreshDownload();
+    }
+
+    @Override protected void onPause() {
+        resumed = false;
+        updateHandler.removeCallbacks(updateTick);
+        super.onPause();
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        state.putBoolean("requestingInstallAccess", requestingInstallAccess);
+        super.onSaveInstanceState(state);
     }
 
     private void openIntent(Intent intent) {
@@ -128,6 +167,13 @@ public final class MainActivity extends Activity {
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         if (request == 1 && result == RESULT_OK && data != null) readPhoto(data.getData());
+        if (request == ALLOW_INSTALL_SOURCE) {
+            requestingInstallAccess = false;
+            if (updateDownload != null && getPackageManager().canRequestPackageInstalls()) {
+                updateDownload.enableAutomaticInstall();
+                refreshDownload();
+            }
+        }
     }
 
     @Override public void onBackPressed() {
@@ -431,8 +477,8 @@ public final class MainActivity extends Activity {
         preview = null;
         if (gallery == null) gallery = BitmapFactory.decodeResource(getResources(), R.drawable.studio_gallery);
         home = new GalleryHome(this, gallery, typeface(1), version, this::pickPhoto, this::showPrivacy, this::showVersion);
-        home.showUpdate(availableUpdate);
         setStudioContent(home, GalleryHome.WALL_TOP, GalleryHome.WALL_BOTTOM);
+        refreshDownload();
     }
 
     private void showEditor() {
@@ -491,38 +537,54 @@ public final class MainActivity extends Activity {
     }
 
     private void showVersion() {
-        String notes = getString(R.string.version_notes);
-        if (availableUpdate != null) notes += "\n\nGitHub 已发布 " + availableUpdate.tag;
+        LinearLayout progressContainer = column();
+        progressContainer.setPadding(dp(24), 0, dp(24), dp(12));
+        updateProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        updateProgress.setMax(100);
+        updateProgress.setContentDescription("更新下载进度");
+        progressContainer.addView(updateProgress, new LinearLayout.LayoutParams(-1, dp(12)));
         versionDialog = new AlertDialog.Builder(this)
                 .setTitle("当前版本 v" + version)
-                .setMessage(notes)
+                .setMessage(getString(R.string.version_notes))
+                .setView(progressContainer)
                 .setNegativeButton("关闭", null)
                 .setPositiveButton("检查更新", null)
                 .create();
-        versionDialog.setOnDismissListener(dialog -> versionDialog = null);
+        versionDialog.setOnDismissListener(dialog -> {
+            if (versionDialog == dialog) {
+                versionDialog = null;
+                updateProgress = null;
+            }
+        });
         versionDialog.show();
         updateVersionDialog();
         versionDialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
-            if (availableUpdate == null) {
-                checkForUpdate();
-            } else {
-                try {
-                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(availableUpdate.releaseUrl())));
-                } catch (ActivityNotFoundException missingBrowser) {
-                    Toast.makeText(this, "请用浏览器打开 GitHub 发布页", Toast.LENGTH_SHORT).show();
-                }
-            }
+            if (verifiedUpdate != null) installUpdate();
+            else if (availableUpdate != null && updateDownload == null) downloadUpdate();
+            else if (updateDownload == null) checkForUpdate();
         });
     }
 
     private void updateVersionDialog() {
+        String status = updateStatus();
+        if (home != null) {
+            home.showUpdate(status != null ? status + "  ›"
+                    : availableUpdate == null ? "" : "发现新版本 " + availableUpdate.tag + "  ›");
+        }
         if (versionDialog == null) return;
         Button action = versionDialog.getButton(AlertDialog.BUTTON_POSITIVE);
-        action.setText(availableUpdate != null ? "前往下载" : checkingUpdate ? "正在检查…" : "检查更新");
-        action.setEnabled(!checkingUpdate || availableUpdate != null);
+        if (verifiedUpdate != null) action.setText("安装更新");
+        else if (updateDownload != null) action.setText("下载中…");
+        else if (availableUpdate != null) action.setText("下载并安装");
+        else action.setText(checkingUpdate ? "正在检查…" : "检查更新");
+        action.setEnabled(verifiedUpdate != null || updateDownload == null && !checkingUpdate);
         String notes = getString(R.string.version_notes);
-        if (availableUpdate != null) notes += "\n\nGitHub 已发布 " + availableUpdate.tag;
+        if (status != null) notes += "\n\n" + status;
+        else if (availableUpdate != null) notes += "\n\nGitHub 已发布 " + availableUpdate.tag;
         versionDialog.setMessage(notes);
+        boolean downloading = updateDownload != null && verifiedUpdate == null;
+        ((View) updateProgress.getParent()).setVisibility(downloading ? View.VISIBLE : View.GONE);
+        if (downloading) updateProgress.setProgress(downloadState == null ? 0 : downloadState.percent);
     }
 
     private void checkForUpdate() {
@@ -535,10 +597,96 @@ public final class MainActivity extends Activity {
                 if (isFinishing() || isDestroyed()) return;
                 checkingUpdate = false;
                 availableUpdate = update;
-                if (home != null) home.showUpdate(update);
                 updateVersionDialog();
             });
         });
+    }
+
+    private String updateStatus() {
+        if (updateDownload == null) return null;
+        if (verifiedUpdate != null) return "可安装 " + updateDownload.tag;
+        if (downloadState != null && downloadState.status == DownloadManager.STATUS_SUCCESSFUL) return "正在验证更新…";
+        if (downloadState != null && downloadState.status == DownloadManager.STATUS_PAUSED) return "下载暂停，等待连接…";
+        return "正在下载 " + updateDownload.tag + " · " + (downloadState == null ? 0 : downloadState.percent) + "%";
+    }
+
+    private void downloadUpdate() {
+        try {
+            updateDownload = UpdateDownload.start(this, availableUpdate);
+        } catch (RuntimeException failure) {
+            Toast.makeText(this, "无法开始下载，请检查存储空间", Toast.LENGTH_LONG).show();
+            return;
+        }
+        refreshDownload();
+    }
+
+    private void refreshDownload() {
+        updateHandler.removeCallbacks(updateTick);
+        if (updateDownload == null) {
+            updateVersionDialog();
+            return;
+        }
+        downloadState = updateDownload.state();
+        if (downloadState.status == DownloadManager.STATUS_FAILED) {
+            discardDownload("更新下载失败，请重试");
+            return;
+        }
+        updateVersionDialog();
+        if (downloadState.status == DownloadManager.STATUS_SUCCESSFUL) {
+            if (verifiedUpdate == null && !verifyingUpdate) verifyDownload();
+            else if (verifiedUpdate != null && updateDownload.installAutomatically()) installUpdate();
+        } else if (resumed) {
+            updateHandler.postDelayed(updateTick, 700);
+        }
+    }
+
+    private void verifyDownload() {
+        verifyingUpdate = true;
+        UpdateDownload download = updateDownload;
+        updateWorker.execute(() -> {
+            Uri apk = download.verifiedApk(installedPackage);
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || updateDownload != download) return;
+                verifyingUpdate = false;
+                if (apk == null) {
+                    discardDownload("更新安装包验证失败，请重新下载");
+                    return;
+                }
+                verifiedUpdate = apk;
+                updateVersionDialog();
+                if (download.installAutomatically()) installUpdate();
+            });
+        });
+    }
+
+    private void discardDownload(String message) {
+        updateDownload.remove();
+        updateDownload = null;
+        downloadState = null;
+        verifiedUpdate = null;
+        updateVersionDialog();
+        if (resumed && home != null) Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+    }
+
+    private void installUpdate() {
+        if (!resumed || home == null || busy || requestingInstallAccess || verifiedUpdate == null) return;
+        updateDownload.pauseAutomaticInstall();
+        try {
+            if (!getPackageManager().canRequestPackageInstalls()) {
+                Intent settings = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + getPackageName()));
+                startActivityForResult(settings, ALLOW_INSTALL_SOURCE);
+                requestingInstallAccess = true;
+                return;
+            }
+            Intent install = new Intent(Intent.ACTION_VIEW)
+                    .setDataAndType(verifiedUpdate, UpdateDownload.APK_TYPE)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(install);
+            if (versionDialog != null) versionDialog.dismiss();
+        } catch (ActivityNotFoundException | SecurityException failure) {
+            Toast.makeText(this, "无法打开系统安装页面", Toast.LENGTH_LONG).show();
+        }
     }
 
     private void setStudioContent(View content, int topColor, int bottomColor) {

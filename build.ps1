@@ -50,9 +50,11 @@ if ($SigningKeyStore) {
     Copy-Item -LiteralPath "$build/aligned.apk" -Destination $package -Force
 }
 $permissions = & "$sdk/aapt.exe" dump permissions $package
-$usesPermissions = @($permissions | Where-Object { $_ -match '^uses-permission' })
-if ($LASTEXITCODE -or $usesPermissions.Count -ne 1 -or $usesPermissions[0] -ne "uses-permission: name='android.permission.INTERNET'") {
-    throw 'APK must request only INTERNET for the GitHub release check'
+$usesPermissions = @($permissions | Where-Object { $_ -match '^uses-permission' } | Sort-Object)
+$expectedPermissions = @("uses-permission: name='android.permission.INTERNET'",
+    "uses-permission: name='android.permission.REQUEST_INSTALL_PACKAGES'")
+if ($LASTEXITCODE -or ($usesPermissions -join '|') -ne ($expectedPermissions -join '|')) {
+    throw 'APK permissions differ from the in-app update requirements'
 }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $apk = [IO.Compression.ZipFile]::OpenRead($package)
