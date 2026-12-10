@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.yihuashi.pic" android:versionCode="122517" android:versionName="1.2.7">
+    package="com.yihuashi.pic" android:versionCode="122518" android:versionName="1.2.8">
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="36" />
     <uses-permission android:name="android.permission.INTERNET" />
     <application android:label="一画室修图" android:icon="@mipmap/studio_launcher"
