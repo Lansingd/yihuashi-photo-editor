@@ -1,15 +1,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.yihuashi.pic" android:versionCode="122513" android:versionName="1.2.3">
+    package="com.yihuashi.pic" android:versionCode="122514" android:versionName="1.2.4">
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="34" />
     <application android:label="一画室修图" android:icon="@mipmap/studio_launcher"
         android:theme="@style/AppTheme" android:allowBackup="false">
         <activity android:name=".MainActivity" android:exported="true" android:label="一画室修图"
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:windowSoftInputMode="adjustResize">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.EDIT" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -21,5 +17,12 @@
                 <data android:mimeType="image/*" />
             </intent-filter>
         </activity>
+        <activity-alias android:name=".StudioLauncher" android:targetActivity=".MainActivity"
+            android:label="一画室修图" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
     </application>
 </manifest>

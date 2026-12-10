@@ -46,7 +46,7 @@ public final class MainActivity extends Activity {
     private final Typeface[] typefaces = new Typeface[PhotoEdit.FONT_NAMES.length];
     private PhotoEdit edit = new PhotoEdit();
     private PhotoEdit beforeAuto, autoUndo, autoRedo;
-    private Bitmap photo;
+    private Bitmap photo, gallery;
     private String savedFilename;
     private LinearLayout page, toolbar, panel, tabs, shortcuts;
     private CanvasView preview;
@@ -402,34 +402,15 @@ public final class MainActivity extends Activity {
     private void showHome() {
         photo = null;
         preview = null;
-        LinearLayout home = column();
-        home.setBackgroundColor(PAPER);
-        page = column();
-        page.setPadding(dp(28), dp(24), dp(28), dp(24));
-        page.setGravity(Gravity.CENTER);
-        ImageView logo = new ImageView(this);
-        logo.setImageResource(R.drawable.studio_icon);
-        page.addView(logo, new LinearLayout.LayoutParams(dp(116), dp(116)));
-        title = label(getString(R.string.app_name), 31, INK, true);
-        title.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams heading = new LinearLayout.LayoutParams(-1, -2);
-        heading.topMargin = dp(18);
-        page.addView(title, heading);
-        TextView open = button("打开照片", true, this::pickPhoto);
-        LinearLayout.LayoutParams action = new LinearLayout.LayoutParams(dp(196), dp(51));
-        action.topMargin = dp(27);
-        page.addView(open, action);
-        home.addView(page, new LinearLayout.LayoutParams(-1, 0, 1));
-        TextView copyright = label(getString(R.string.copyright_notice), 11, INK, false);
-        copyright.setGravity(Gravity.CENTER);
-        copyright.setAlpha(.5f);
-        LinearLayout.LayoutParams footer = new LinearLayout.LayoutParams(-1, -2);
-        footer.setMargins(dp(16), 0, dp(16), dp(18));
-        home.addView(copyright, footer);
-        setContentView(home);
+        getWindow().setStatusBarColor(GalleryHome.WALL_TOP);
+        getWindow().setNavigationBarColor(GalleryHome.WALL_BOTTOM);
+        if (gallery == null) gallery = BitmapFactory.decodeResource(getResources(), R.drawable.studio_gallery);
+        setContentView(new GalleryHome(this, gallery, typeface(1), this::pickPhoto));
     }
 
     private void showEditor() {
+        getWindow().setStatusBarColor(PAPER);
+        getWindow().setNavigationBarColor(PAPER);
         page = column();
         page.setBackgroundColor(PAPER);
         toolbar = row();
@@ -870,6 +851,8 @@ public final class MainActivity extends Activity {
         private boolean pinched;
         private float displayScale;
         private int handle;
+        private boolean cornerDragging;
+        private float cornerStartX, cornerStartY, fingerX, fingerY;
         private boolean moved, brushing;
 
         CanvasView() {
@@ -956,8 +939,52 @@ public final class MainActivity extends Activity {
             canvas.drawPath(outline, guide);
             guide.setStyle(Paint.Style.FILL);
             for (int i = 0; i < 4; i++) {
-                canvas.drawCircle(screenX(corners, i), screenY(corners, i), dp(8), guide);
+                float x = screenX(corners, i), y = screenY(corners, i);
+                guide.setColor(INK);
+                canvas.drawCircle(x, y, dp(8), guide);
+                guide.setColor(GOLD);
+                guide.setStrokeWidth(dp(2));
+                guide.setStyle(Paint.Style.STROKE);
+                canvas.drawCircle(x, y, dp(7), guide);
+                guide.setStyle(Paint.Style.FILL);
             }
+            if (cornerDragging) drawCornerLoupe(canvas, corners);
+        }
+
+        private void drawCornerLoupe(Canvas canvas, PaperCorrection corners) {
+            float size = Math.min(dp(116), Math.min(getWidth(), getHeight()) * .42f);
+            int margin = dp(10);
+            float left = fingerX < getWidth() / 2f ? getWidth() - margin - size : margin;
+            float top = fingerY < getHeight() / 2f ? getHeight() - margin - size : margin;
+            RectF window = new RectF(left, top, left + size, top + size);
+            float x = window.centerX(), y = window.centerY();
+            guide.setColor(0xb023211d);
+            canvas.drawRoundRect(left - dp(2), top - dp(2), window.right + dp(2), window.bottom + dp(2),
+                    dp(12), dp(12), guide);
+            canvas.save();
+            Path clip = new Path();
+            clip.addRoundRect(window, dp(10), dp(10), Path.Direction.CW);
+            canvas.clipPath(clip);
+            canvas.drawColor(DECK);
+            canvas.save();
+            canvas.translate(x, y);
+            canvas.scale(displayScale * 3.5f, displayScale * 3.5f);
+            canvas.translate(-corners.x(handle) * photo.getWidth(), -corners.y(handle) * photo.getHeight());
+            edit.original(canvas, photo, true, pixels);
+            canvas.restore();
+            drawLoupeCross(canvas, x, y, INK, dp(3));
+            drawLoupeCross(canvas, x, y, GOLD, dp(1));
+            canvas.restore();
+        }
+
+        private void drawLoupeCross(Canvas canvas, float x, float y, int color, float strokeWidth) {
+            guide.setColor(color);
+            guide.setStrokeWidth(strokeWidth);
+            float inner = dp(3), outer = dp(15);
+            canvas.drawLine(x - outer, y, x - inner, y, guide);
+            canvas.drawLine(x + inner, y, x + outer, y, guide);
+            canvas.drawLine(x, y - outer, x, y - inner, guide);
+            canvas.drawLine(x, y + inner, x, y + outer, guide);
         }
 
         private float screenX(PaperCorrection corners, int index) { return shown.left + corners.x(index) * shown.width(); }
@@ -997,23 +1024,14 @@ public final class MainActivity extends Activity {
             if (busy || photo == null) return false;
             if (tab == RETOUCH) return brushTouch(event);
             if (tab == FRAME && edit.frame == PhotoEdit.ROUND_FRAME) return circleTouch(event);
-            if (!isCropping() && !isCorrecting() && (tab != CAPTION || edit.caption.isEmpty())) return false;
+            if (isCorrecting()) return correctionTouch(event);
+            if (!isCropping() && (tab != CAPTION || edit.caption.isEmpty())) return false;
             float x = event.getX(), y = event.getY();
             if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
                 sx = x;
                 sy = y;
                 moved = false;
                 if (tab == CAPTION) return shown.contains(x, y);
-                if (isCorrecting()) {
-                    PaperCorrection corners = guideCorners();
-                    for (int i = 0; i < 4; i++) {
-                        if (Math.hypot(x - screenX(corners, i), y - screenY(corners, i)) < dp(30)) {
-                            handle = i;
-                            return true;
-                        }
-                    }
-                    return false;
-                }
                 RectF area = cropOnScreen();
                 int margin = dp(25);
                 RectF near = new RectF(area);
@@ -1030,19 +1048,6 @@ public final class MainActivity extends Activity {
             if (event.getActionMasked() == MotionEvent.ACTION_UP ||
                     event.getActionMasked() == MotionEvent.ACTION_CANCEL) return true;
             if (event.getActionMasked() != MotionEvent.ACTION_MOVE) return true;
-            if (isCorrecting()) {
-                if (!moved && Math.hypot(x - sx, y - sy) < dp(3)) return true;
-                PaperCorrection corners = guideCorners();
-                PaperCorrection next = corners.move(handle, (x - shown.left) / shown.width(), (y - shown.top) / shown.height());
-                if (corners == next) return true;
-                if (!moved && beforeAuto == null) checkpoint();
-                moved = true;
-                edit.correction = next;
-                edit.crop.set(0, 0, 1, 1);
-                if (beforeAuto != null) setAutoApplyEnabled();
-                invalidate();
-                return true;
-            }
             if (!moved) {
                 if (Math.hypot(x - sx, y - sy) < dp(3)) return true;
                 checkpoint();
@@ -1064,6 +1069,53 @@ public final class MainActivity extends Activity {
                 if ((handle & 8) > 0) edit.crop.bottom = PhotoEdit.clamp(initialCrop.bottom + dy, initialCrop.top + .06f, 1);
                 TextView size = panel.findViewWithTag("cropSize");
                 if (size != null) size.setText(cropDimensions());
+            }
+            invalidate();
+            return true;
+        }
+
+        private boolean correctionTouch(MotionEvent event) {
+            float x = event.getX(), y = event.getY();
+            PaperCorrection corners = guideCorners();
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    handle = -1;
+                    float nearest = dp(36);
+                    for (int i = 0; i < 4; i++) {
+                        float distance = (float) Math.hypot(x - screenX(corners, i), y - screenY(corners, i));
+                        if (distance < nearest) {
+                            nearest = distance;
+                            handle = i;
+                        }
+                    }
+                    if (handle < 0) return false;
+                    sx = fingerX = x;
+                    sy = fingerY = y;
+                    cornerStartX = corners.x(handle);
+                    cornerStartY = corners.y(handle);
+                    moved = false;
+                    cornerDragging = true;
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    if (!cornerDragging || event.getPointerCount() != 1) return true;
+                    fingerX = x;
+                    fingerY = y;
+                    if (moved || Math.hypot(x - sx, y - sy) >= dp(2)) {
+                        PaperCorrection next = corners.move(handle, cornerStartX + (x - sx) / shown.width(),
+                                cornerStartY + (y - sy) / shown.height());
+                        if (corners != next) {
+                            if (!moved && beforeAuto == null) checkpoint();
+                            moved = true;
+                            edit.correction = next;
+                            edit.crop.set(0, 0, 1, 1);
+                            if (beforeAuto != null) setAutoApplyEnabled();
+                        }
+                    }
+                    break;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    cornerDragging = false;
+                    break;
             }
             invalidate();
             return true;
