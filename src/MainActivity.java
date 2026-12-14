@@ -90,6 +90,9 @@ public final class MainActivity extends Activity {
         } catch (android.content.pm.PackageManager.NameNotFoundException impossible) {
             throw new IllegalStateException(impossible);
         }
+        StudioDiagnostics.step("launch version=" + version + " api=" + android.os.Build.VERSION.SDK_INT);
+        Context app = getApplicationContext();
+        updateWorker.execute(() -> StudioDiagnostics.recordSystemExits(app));
         updateDownload = UpdateDownload.restore(this);
         if (updateDownload != null && !ReleaseUpdate.newer(updateDownload.tag, version)) {
             updateDownload.remove();
@@ -200,6 +203,7 @@ public final class MainActivity extends Activity {
 
     private void readPhoto(Uri uri) {
         if (uri == null || busy) return;
+        StudioDiagnostics.step("open-photo");
         busy = true;
         showStatus("正在打开照片…");
         worker.execute(() -> {
@@ -213,6 +217,7 @@ public final class MainActivity extends Activity {
                     decoder.setTargetSize(Math.max(1, Math.round(width * scale)),
                             Math.max(1, Math.round(height * scale)));
                 });
+                StudioDiagnostics.step("photo-opened " + decoded.getWidth() + "x" + decoded.getHeight());
                 runOnUiThread(() -> {
                     if (isDestroyed()) return;
                     photo = decoded;
@@ -229,6 +234,7 @@ public final class MainActivity extends Activity {
                     showEditor();
                 });
             } catch (IOException | RuntimeException | OutOfMemoryError failure) {
+                StudioDiagnostics.failure("open-failed", failure);
                 runOnUiThread(() -> {
                     busy = false;
                     showStatus("无法打开此图片");
@@ -244,6 +250,7 @@ public final class MainActivity extends Activity {
             showSaved();
             return;
         }
+        StudioDiagnostics.step("save-photo");
         busy = true;
         showStatus("正在保存…");
         Bitmap input = photo;
@@ -257,6 +264,7 @@ public final class MainActivity extends Activity {
                 RectF bounds = settings.outputRect(input);
                 int width = Math.max(1, Math.round(bounds.width()));
                 int height = Math.max(1, Math.round(bounds.height()));
+                StudioDiagnostics.step("render-export " + width + "x" + height);
                 output = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
                 Canvas canvas = new Canvas(output);
                 canvas.scale(width / bounds.width(), height / bounds.height());
@@ -278,6 +286,7 @@ public final class MainActivity extends Activity {
                 ContentValues ready = new ContentValues();
                 ready.put(MediaStore.Images.Media.IS_PENDING, 0);
                 if (store.update(uri, ready, null, null) != 1) throw new IOException("Could not publish JPEG");
+                StudioDiagnostics.step("photo-saved");
                 String filename = displayName(store, uri, requestedFilename);
                 runOnUiThread(() -> {
                     busy = false;
@@ -291,6 +300,7 @@ public final class MainActivity extends Activity {
                     }
                 });
             } catch (IOException | RuntimeException | OutOfMemoryError failure) {
+                StudioDiagnostics.failure("save-failed", failure);
                 if (uri != null) {
                     try { getContentResolver().delete(uri, null, null); }
                     catch (RuntimeException ignored) { }
@@ -308,6 +318,7 @@ public final class MainActivity extends Activity {
 
     private void autoEdit() {
         if (photo == null || busy || beforeAuto != null || beforeTool != null) return;
+        StudioDiagnostics.step("auto-edit");
         busy = true;
         showStatus("正在识别画纸…");
         Bitmap input = photo;
@@ -328,7 +339,7 @@ public final class MainActivity extends Activity {
                 preview.getPixels(pixels, 0, width, 0, 0, width, height);
                 found = PaperCorrection.fromDetectedCorners(PaperEdgeDetector.detect(pixels, width, height));
             } catch (RuntimeException | OutOfMemoryError failure) {
-                android.util.Log.w("StudioAutoEdit", "Paper detection failed", failure);
+                StudioDiagnostics.failure("auto-edit-failed", failure);
             } finally {
                 if (preview != input) preview.recycle();
             }
@@ -382,6 +393,7 @@ public final class MainActivity extends Activity {
     }
 
     private void applyAuto() {
+        StudioDiagnostics.step("apply-auto-edit");
         autoUndo = beforeAuto;
         autoRedo = null;
         autoUndoTab = beforeAutoTab;
@@ -418,6 +430,7 @@ public final class MainActivity extends Activity {
             if (!busy) Toast.makeText(this, "这张照片的修补笔画已达上限", Toast.LENGTH_SHORT).show();
             return;
         }
+        StudioDiagnostics.step("retouch");
         busy = true;
         showStatus("正在修补…");
         Bitmap input = photo;
@@ -427,6 +440,7 @@ public final class MainActivity extends Activity {
             try {
                 patch = RetouchPatch.fill(input, previous, stroke, diameter);
             } catch (RuntimeException | OutOfMemoryError failure) {
+                StudioDiagnostics.failure("retouch-failed", failure);
                 patch = null;
             }
             RetouchPatch result = patch;
@@ -476,7 +490,8 @@ public final class MainActivity extends Activity {
         photo = null;
         preview = null;
         if (gallery == null) gallery = BitmapFactory.decodeResource(getResources(), R.drawable.studio_gallery);
-        home = new GalleryHome(this, gallery, typeface(1), version, this::pickPhoto, this::showPrivacy, this::showVersion);
+        home = new GalleryHome(this, gallery, typeface(1), version, this::pickPhoto, this::showPrivacy,
+                this::showVersion, this::showDiagnostics);
         setStudioContent(home, GalleryHome.WALL_TOP, GalleryHome.WALL_BOTTOM);
         refreshDownload();
     }
@@ -534,6 +549,46 @@ public final class MainActivity extends Activity {
                 .setMessage(R.string.privacy_summary)
                 .setPositiveButton("关闭", null)
                 .show();
+    }
+
+    private void showDiagnostics() {
+        final String report;
+        try {
+            report = StudioDiagnostics.report();
+        } catch (IOException | RuntimeException failure) {
+            Toast.makeText(this, "无法读取本机诊断日志", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (report.isEmpty()) {
+            new AlertDialog.Builder(this).setTitle("诊断日志").setMessage("暂无本机记录")
+                    .setPositiveButton("关闭", null).show();
+            return;
+        }
+        TextView lines = new TextView(this);
+        lines.setTypeface(Typeface.MONOSPACE);
+        lines.setTextSize(12);
+        lines.setPadding(dp(20), dp(12), dp(20), dp(12));
+        lines.setTextIsSelectable(true);
+        lines.setText(report);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(lines);
+        scroll.setFocusable(false);
+        new AlertDialog.Builder(this).setTitle("诊断日志")
+                .setView(scroll)
+                .setNegativeButton("关闭", null)
+                .setPositiveButton("复制日志", (dialog, button) -> {
+                    ClipData clip = ClipData.newPlainText("一画室修图诊断日志", report);
+                    if (android.os.Build.VERSION.SDK_INT >= 33) {
+                        android.os.PersistableBundle extras = new android.os.PersistableBundle();
+                        extras.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true);
+                        clip.getDescription().setExtras(extras);
+                    }
+                    getSystemService(ClipboardManager.class).setPrimaryClip(clip);
+                    if (android.os.Build.VERSION.SDK_INT < 33) {
+                        Toast.makeText(this, "已复制日志", Toast.LENGTH_SHORT).show();
+                    }
+                }).show();
+        scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
     }
 
     private void showVersion() {
@@ -809,6 +864,7 @@ public final class MainActivity extends Activity {
             int index = i;
             tabs.addView(button(TABS[i], i == tab, () -> {
                 tab = index;
+                StudioDiagnostics.step("tool-tab=" + TABS[index]);
                 updatePanel();
             }), new LinearLayout.LayoutParams(0, -1, 1));
         }
@@ -861,6 +917,7 @@ public final class MainActivity extends Activity {
     }
 
     private void startTool(int index) {
+        StudioDiagnostics.step("begin-geometry=" + EDIT_TOOLS[index]);
         beforeTool = edit;
         edit = edit.copy();
         editTool = index;
@@ -871,6 +928,7 @@ public final class MainActivity extends Activity {
 
     private void finishTool(boolean apply) {
         if (beforeTool == null) return;
+        StudioDiagnostics.step((apply ? "apply-geometry=" : "cancel-geometry=") + EDIT_TOOLS[editTool]);
         PhotoEdit previous = beforeTool;
         beforeTool = null;
         correctionPreview = false;

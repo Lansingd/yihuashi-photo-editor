@@ -31,7 +31,7 @@ final class GalleryHome extends ViewGroup {
     private float scale, galleryBottom;
 
     GalleryHome(Context context, Bitmap scene, Typeface serif, String versionName,
-            Runnable pickPhoto, Runnable showPrivacy, Runnable showVersion) {
+            Runnable pickPhoto, Runnable showPrivacy, Runnable showVersion, Runnable showDiagnostics) {
         super(context);
         this.scene = scene;
         setWillNotDraw(false);
@@ -80,6 +80,10 @@ final class GalleryHome extends ViewGroup {
         footerLinks = new LinearLayout(context);
         TextView privacy = link(getResources().getString(R.string.privacy_title), showPrivacy);
         version = link("v" + versionName, showVersion);
+        version.setOnLongClickListener(view -> {
+            showDiagnostics.run();
+            return true;
+        });
         footerLinks.addView(privacy, new LinearLayout.LayoutParams(0, -1, 1));
         footerLinks.addView(version, new LinearLayout.LayoutParams(0, -1, 1));
         addView(footerLinks);
