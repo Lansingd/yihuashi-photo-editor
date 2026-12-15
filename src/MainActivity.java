@@ -10,6 +10,7 @@ import android.content.res.ColorStateList;
 import android.database.Cursor;
 import android.graphics.*;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
@@ -38,6 +39,7 @@ public final class MainActivity extends Activity {
     private static final int HAIRLINE = 0xffe7decf;
     private static final int GOLD = 0xffffd664;
     private static final int DECK = 0xffeee9df;
+    private static final int BRUSH_MIN = 8, BRUSH_MAX = 70, BRUSH_GUIDE = 0xaaffc449;
     private static final int EDIT = 0, TONE = 1, RETOUCH = 2, FRAME = 3, CAPTION = 4;
     private static final int CROP = 0, ROTATE = 1, CORRECT = 2;
     private static final int ALLOW_INSTALL_SOURCE = 2;
@@ -536,8 +538,8 @@ public final class MainActivity extends Activity {
         rule.setBackgroundColor(HAIRLINE);
         page.addView(rule, new LinearLayout.LayoutParams(-1, dp(1)));
         tabs = row();
-        tabs.setPadding(dp(5), dp(4), dp(5), dp(4));
-        page.addView(tabs, new LinearLayout.LayoutParams(-1, dp(53)));
+        tabs.setPaddingRelative(dp(12), dp(5), dp(12), dp(5));
+        page.addView(tabs, new LinearLayout.LayoutParams(-1, dp(58)));
         setStudioContent(page, PAPER, PAPER);
         updatePanel();
         updateActions();
@@ -862,11 +864,19 @@ public final class MainActivity extends Activity {
         }
         for (int i = 0; i < TABS.length; i++) {
             int index = i;
-            tabs.addView(button(TABS[i], i == tab, () -> {
+            boolean selected = i == tab;
+            TextView tool = button(TABS[i], selected, () -> {
                 tab = index;
                 StudioDiagnostics.step("tool-tab=" + TABS[index]);
                 updatePanel();
-            }), new LinearLayout.LayoutParams(0, -1, 1));
+            });
+            tool.setSelected(selected);
+            GradientDrawable tile = rounded(selected ? 0xffffe49b : 0xfff6f0e5, 13);
+            tile.setStroke(dp(1), selected ? 0xffddba65 : 0xffeae0d1);
+            tool.setBackground(new RippleDrawable(ColorStateList.valueOf(0x227f5616), tile, null));
+            LinearLayout.LayoutParams slot = new LinearLayout.LayoutParams(0, -1, 1);
+            if (i > 0) slot.setMarginStart(dp(6));
+            tabs.addView(tool, slot);
         }
         switch (tab) {
             case EDIT:
@@ -878,7 +888,7 @@ public final class MainActivity extends Activity {
                 break;
             case RETOUCH:
                 panel.addView(label("轻点或涂过污渍，松手后修补", 13, INK, true), new LinearLayout.LayoutParams(-1, dp(31)));
-                slider("笔刷大小", 8, 70, brushSize, false, value -> brushSize = value, false);
+                showBrushSize();
                 break;
             case FRAME:
                 frameChoices();
@@ -1001,16 +1011,39 @@ public final class MainActivity extends Activity {
     }
 
     private void slider(String heading, int low, int high, int value, boolean angle, IntConsumer listener) {
-        slider(heading, low, high, value, angle, listener, true);
-    }
-
-    private void slider(String heading, int low, int high, int value, boolean angle, IntConsumer listener, boolean record) {
         LinearLayout info = row();
         TextView name = label(heading, 13, INK, true);
         info.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
         TextView amount = label(number(value, angle), 13, MUTED, false);
         info.addView(amount);
         panel.addView(info, new LinearLayout.LayoutParams(-1, dp(23)));
+        SeekBar seek = seekBar(heading, low, high, value, true, changed -> {
+            listener.accept(changed);
+            amount.setText(number(changed, angle));
+        });
+        panel.addView(seek, new LinearLayout.LayoutParams(-1, dp(44)));
+    }
+
+    private void showBrushSize() {
+        LinearLayout controls = row();
+        controls.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout settings = column();
+        String heading = "笔刷大小";
+        settings.addView(label(heading, 13, INK, true), new LinearLayout.LayoutParams(-1, -2));
+        View sample = new BrushSample();
+        SeekBar seek = seekBar(heading, BRUSH_MIN, BRUSH_MAX, brushSize, false, value -> {
+            brushSize = value;
+            sample.invalidate();
+        });
+        settings.addView(seek, new LinearLayout.LayoutParams(-1, dp(44)));
+        controls.addView(settings, new LinearLayout.LayoutParams(0, -2, 1));
+        LinearLayout.LayoutParams previewSlot = new LinearLayout.LayoutParams(dp(78), dp(78));
+        previewSlot.setMarginStart(dp(8));
+        controls.addView(sample, previewSlot);
+        panel.addView(controls, new LinearLayout.LayoutParams(-1, -2));
+    }
+
+    private SeekBar seekBar(String heading, int low, int high, int value, boolean record, IntConsumer listener) {
         SeekBar seek = new SeekBar(this);
         seek.setContentDescription(heading);
         seek.setMax(high - low);
@@ -1029,11 +1062,10 @@ public final class MainActivity extends Activity {
                 if (!user || busy) return;
                 if (!tracking && record) checkpoint();
                 listener.accept(progress + low);
-                amount.setText(number(progress + low, angle));
                 preview.invalidate();
             }
         });
-        panel.addView(seek, new LinearLayout.LayoutParams(-1, dp(44)));
+        return seek;
     }
 
     private static String number(int value, boolean angle) {
@@ -1185,6 +1217,31 @@ public final class MainActivity extends Activity {
         return drawable;
     }
 
+    private float brushDiameter() { return dp(brushSize); }
+
+    private final class BrushSample extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        BrushSample() {
+            super(MainActivity.this);
+            setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            setBackground(rounded(0xfff6f0e5, 13));
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            float radius = brushDiameter() / 2;
+            float x = getWidth() / 2f, y = getHeight() / 2f;
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(BRUSH_GUIDE);
+            canvas.drawCircle(x, y, radius, paint);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setColor(0xff95671a);
+            float outline = dp(1);
+            paint.setStrokeWidth(outline);
+            canvas.drawCircle(x, y, radius - outline / 2, paint);
+        }
+    }
+
     private final class CanvasView extends View {
         private final Paint guide = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final PathEffect rotationDashes = new DashPathEffect(new float[]{dp(6), dp(4)}, 0);
@@ -1280,11 +1337,11 @@ public final class MainActivity extends Activity {
         private void drawBrush(Canvas canvas) {
             canvas.save();
             canvas.clipRect(shown);
-            guide.setColor(0xaaffc449);
+            guide.setColor(BRUSH_GUIDE);
             guide.setStyle(Paint.Style.STROKE);
             guide.setStrokeCap(Paint.Cap.ROUND);
             guide.setStrokeJoin(Paint.Join.ROUND);
-            guide.setStrokeWidth(dp(brushSize));
+            guide.setStrokeWidth(brushDiameter());
             canvas.drawPath(brush, guide);
             guide.setStyle(Paint.Style.FILL);
             canvas.restore();
@@ -1588,7 +1645,7 @@ public final class MainActivity extends Activity {
                 case MotionEvent.ACTION_UP:
                     if (!brushing) return false;
                     addBrushPoint(x, y);
-                    float[] center = {sx, sy, sx + dp(brushSize), sy};
+                    float[] center = {sx, sy, sx + brushDiameter(), sy};
                     screenToSource.mapPoints(center);
                     float diameter = (float) Math.hypot(center[2] - center[0], center[3] - center[1]);
                     Path source = new Path();

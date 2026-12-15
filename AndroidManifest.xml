@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.yihuashi.pic" android:versionCode="122521" android:versionName="1.2.11">
+    package="com.yihuashi.pic" android:versionCode="122522" android:versionName="1.2.12">
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="36" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
